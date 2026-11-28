@@ -136,9 +136,9 @@ async fn relay_flow<T: PunchTransport>(kind: TransportKind, proto: RelayProto) {
             .unwrap();
         }
         let (remote, _, plan) = await_punch_at(&mut sig, 0, WAIT).await.unwrap();
-        let p = punch(&*t, me, remote, dead, plan, &mut inbound).await;
+        let p = punch(&t, me, remote, dead, plan, &mut inbound).await;
         assert!(p.conn.is_none(), "punch to a dead address must fail");
-        let r = relay_fallback(&mut sig, &*t, me, remote, 0, WAIT, &mut inbound)
+        let r = relay_fallback(&mut sig, &t, me, remote, 0, WAIT, &mut inbound)
             .await
             .unwrap();
         acc.abort();

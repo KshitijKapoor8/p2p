@@ -3,8 +3,8 @@
 //! fallback (M100).
 
 use crate::punch::{
-    hello, method_for, overall_method, punch, punch_relayed, relay_method_for, spawn_acceptor,
-    Inbound, Kept, PunchOutcome, PunchTransport, HELLO_TIMEOUT,
+    drain_losers, hello, method_for, overall_method, punch, punch_relayed, relay_method_for,
+    spawn_acceptor, Inbound, Kept, PunchOutcome, PunchTransport, HELLO_TIMEOUT,
 };
 use crate::relay::{parse_token, Token};
 use crate::signal::{read_signal, write_signal, Signal};
@@ -178,7 +178,7 @@ pub struct RelayAttempt<C> {
 /// connect through the relay with the punch rules ([`punch_relayed`]).
 pub async fn relay_fallback<T: PunchTransport>(
     sig: &mut Signaller,
-    t: &T,
+    t: &Arc<T>,
     me: u32,
     remote: u32,
     attempt: u32,
@@ -217,6 +217,12 @@ pub struct AttemptReport {
     /// "punched" | "relay-needed" (no relay tried) | "relayed" | "relay-failed".
     pub method: &'static str,
     pub elapsed_ns: u64,
+    /// Punch instant .. kept connection confirmed on this side (includes `ADOPT_GRACE` when
+    /// `grace_adopt`); `None` if the punch failed.
+    pub decided_ns: Option<u64>,
+    /// The lower id adopted the accepted connection while its own dial was still pending
+    /// (tie-break v2, DESIGN §7).
+    pub grace_adopt: bool,
     /// Which of our connections survived the tie-break ("dialed"/"accepted").
     pub kept: Option<&'static str>,
     pub closed_duplicate: bool,
@@ -303,7 +309,7 @@ pub async fn peer_attempt<T: PunchTransport>(
         let (remote, raddr, plan) = await_punch_at(sig, spec.attempt, spec.wait)
             .await
             .map_err(|e| step("punch_at", e))?;
-        let out = punch(&*t, spec.me, remote, raddr, plan, &mut inbound).await;
+        let out = punch(&t, spec.me, remote, raddr, plan, &mut inbound).await;
         let ok = out.conn.is_some();
         let transport = t.kind().name();
         log.emit(Event::Punch {
@@ -333,6 +339,8 @@ pub async fn peer_attempt<T: PunchTransport>(
             ok,
             method: method_for(ok),
             elapsed_ns: out.elapsed_ns,
+            decided_ns: out.decided_ns,
+            grace_adopt: out.grace_adopt,
             kept: out.kept.map(|k| k.name()),
             closed_duplicate: out.closed_duplicate,
             at_ns: plan.at_ns,
@@ -355,7 +363,7 @@ pub async fn peer_attempt<T: PunchTransport>(
         if !ok && spec.relay {
             let r = relay_fallback(
                 sig,
-                &*t,
+                &t,
                 spec.me,
                 remote,
                 spec.attempt,
@@ -396,6 +404,7 @@ pub async fn peer_attempt<T: PunchTransport>(
     }
     .await;
     acceptor.abort();
+    drain_losers(inbound);
     let (report, conn) = res?;
     Ok(Attempt {
         report,

@@ -286,11 +286,11 @@ async fn tcp_pair(
     let (oa, ob) = tokio::join!(
         async {
             delay(1).await;
-            punch(&*ta, 1, 2, tb.local_addr(), plan, &mut ia).await
+            punch(&ta, 1, 2, tb.local_addr(), plan, &mut ia).await
         },
         async {
             delay(2).await;
-            punch(&*tb, 2, 1, ta.local_addr(), plan, &mut ib).await
+            punch(&tb, 2, 1, ta.local_addr(), plan, &mut ib).await
         },
     );
     acc_a.abort();
@@ -352,7 +352,7 @@ async fn tcp_unreachable_target_fails_after_timeout() {
         at_ns: now_ns() + 10_000_000,
         timeout_ms: 600,
     };
-    let out = tokio::time::timeout(LIMIT, punch(&*t, 1, 2, dead, plan, &mut inbound))
+    let out = tokio::time::timeout(LIMIT, punch(&t, 1, 2, dead, plan, &mut inbound))
         .await
         .unwrap();
     acc.abort();
@@ -385,7 +385,7 @@ async fn unreachable_target_fails_after_timeout() {
         at_ns: now_ns() + 10_000_000,
         timeout_ms: 300,
     };
-    let out = tokio::time::timeout(LIMIT, punch(&*t, 1, 2, dead, plan, &mut inbound))
+    let out = tokio::time::timeout(LIMIT, punch(&t, 1, 2, dead, plan, &mut inbound))
         .await
         .unwrap();
     acc.abort();
