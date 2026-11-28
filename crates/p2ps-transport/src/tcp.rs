@@ -8,6 +8,9 @@
 //! TLS client (both did, or the peer's SYN reached our listener), so the TLS role is passed in by
 //! the caller (rule used by `p2ps-rendezvous`: lower peer id = TLS client) and is also applied to
 //! an inbound connection from the punch target.
+//!
+//! Relay fallback (M100): [`TcpTransport::connect_relay`] dials a splice relay, writes a session
+//! token, and runs TLS end-to-end through it with the same explicit role rule.
 
 use crate::common::{inbox, instant_at, pump, wait_punch, Inbox, Stats, ALPN};
 use crate::{
@@ -185,6 +188,33 @@ impl TcpTransport {
         let s = tokio::time::timeout_at(deadline, self.tls(tcp, tls_client))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp punch: TLS by deadline"))??;
+        Ok(TcpConn::new(s, now_ns() - t0))
+    }
+
+    /// Connect through a TCP splice relay (M100 fallback): at `plan.at_ns`, open a TCP connection
+    /// to `relay` from our listening port (ephemeral if that 4-tuple is taken), write `token`
+    /// (relay framing that the relay consumes; not counted in [`ConnStats`]), then run TLS
+    /// end-to-end with the peer in the given role. The relay only splices bytes, so the TLS
+    /// handshake completes once the peer has also arrived. Gives up with `TimedOut` at
+    /// `at_ns + timeout_ms`. `handshake_ns` = start of the connect() .. TLS finished.
+    pub async fn connect_relay(
+        &self,
+        relay: SocketAddr,
+        token: &[u8],
+        plan: PunchPlan,
+        tls_client: bool,
+    ) -> io::Result<TcpConn> {
+        let deadline = instant_at(plan.at_ns + plan.timeout_ms * 1_000_000);
+        wait_punch(Some(plan)).await;
+        let t0 = now_ns();
+        let open = async {
+            let mut tcp = self.dial(relay).await?;
+            tcp.write_all(token).await?;
+            self.tls(tcp, tls_client).await
+        };
+        let s = tokio::time::timeout_at(deadline, open)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp relay: TLS by deadline"))??;
         Ok(TcpConn::new(s, now_ns() - t0))
     }
 
@@ -503,6 +533,67 @@ mod tests {
         let m = Msg::Have { sent_ns: 1, seq: 2 };
         cb.send_ctrl(&m).await.unwrap();
         assert_eq!(ca.recv().await.unwrap(), Some(m));
+    }
+
+    /// Through a minimal splice relay: each side's token arrives first and is consumed by the
+    /// relay, then TLS runs end-to-end with the given roles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_relay_token_then_tls() {
+        use tokio::io::AsyncReadExt;
+        let tls = TlsMaterial::generate().unwrap();
+        let (a, b) = (bind(&tls).await, bind(&tls).await);
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raddr = relay.local_addr().unwrap();
+        let splice = tokio::spawn(async move {
+            let mut socks = vec![];
+            for _ in 0..2 {
+                let (mut s, from) = relay.accept().await.unwrap();
+                let mut tok = [0u8; 4];
+                s.read_exact(&mut tok).await.unwrap();
+                assert_eq!(&tok, b"tokn");
+                socks.push((s, from));
+            }
+            let (mut x, fx) = socks.remove(0);
+            let (mut y, fy) = socks.remove(0);
+            let _ = tokio::io::copy_bidirectional(&mut x, &mut y).await;
+            (fx, fy)
+        });
+        let p = plan(10, 3000);
+        let (ra, rb) = tokio::join!(
+            a.connect_relay(raddr, b"tokn", p, true),
+            b.connect_relay(raddr, b"tokn", p, false),
+        );
+        let (ca, cb) = (ra.unwrap(), rb.unwrap());
+        let m = Msg::Have { sent_ns: 1, seq: 3 };
+        ca.send_ctrl(&m).await.unwrap();
+        assert_eq!(cb.recv().await.unwrap(), Some(m.clone()));
+        cb.send_ctrl(&m).await.unwrap();
+        assert_eq!(ca.recv().await.unwrap(), Some(m));
+        assert_eq!(ca.stats().ctrl_tx, cb.stats().ctrl_rx, "token not counted");
+        drop((ca, cb));
+        let (fx, fy) = splice.await.unwrap();
+        let mut from = [fx, fy];
+        from.sort();
+        let mut want = [a.local_addr(), b.local_addr()];
+        want.sort();
+        assert_eq!(from, want, "dialed from the listening ports");
+    }
+
+    #[tokio::test]
+    async fn connect_relay_times_out_without_peer() {
+        let tls = TlsMaterial::generate().unwrap();
+        let a = bind(&tls).await;
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raddr = relay.local_addr().unwrap();
+        // Accepts and holds the connection but never pairs it: TLS cannot complete.
+        let hold = tokio::spawn(async move {
+            let s = relay.accept().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(s);
+        });
+        let e = a.connect_relay(raddr, b"t", plan(0, 300), true).await;
+        assert_eq!(e.err().unwrap().kind(), io::ErrorKind::TimedOut);
+        hold.abort();
     }
 
     /// A peer with a different certificate is rejected (TLS authenticates the punched link).
