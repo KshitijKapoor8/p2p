@@ -321,10 +321,12 @@ pub fn snapshot_qdiscs(n: usize) -> Vec<QdiscCounters> {
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct LossCheck {
     pub configured_path_loss: f64,
-    /// Netem random-loss drops / packets offered, pooled over all ports (tbf drops excluded).
+    /// Netem's own (PRNG) drops / packets offered to netem, pooled over all ports. tbf drops are
+    /// excluded from the numerator but included in the denominator (they were offered to netem).
     pub measured_link_loss: f64,
     /// 1 - (1 - link)^2: a path crosses two netem qdiscs.
     pub implied_path_loss: f64,
+    /// Packets offered to netem (= netem Sent + netem dropped, the latter including tbf drops).
     pub packets: u64,
     pub tbf_dropped: u64,
     pub before: Vec<QdiscCounters>,
@@ -333,16 +335,20 @@ pub struct LossCheck {
 
 impl LossCheck {
     pub fn compute(configured_pct: f64, before: Vec<QdiscCounters>, after: Vec<QdiscCounters>) -> Self {
-        let (mut sent, mut drop, mut tbf) = (0u64, 0u64, 0u64);
+        // Kernel accounting, verified on 6.18 (JOURNAL 2026-11-27, netlab calibration): a tbf
+        // child drop is also counted in the parent netem's `dropped`, and netem's `Sent` counts
+        // only packets dequeued from the child, i.e. it excludes tbf drops. So
+        //   offered to netem = netem Sent + netem dropped   (dropped includes tbf drops)
+        //   netem's own loss = netem dropped - tbf dropped.
+        let (mut offered, mut drop, mut tbf) = (0u64, 0u64, 0u64);
         for (b, a) in before.iter().zip(&after) {
-            sent += a.netem_sent_pkts.saturating_sub(b.netem_sent_pkts);
-            // NOTE (verify after reboot): assumes child (tbf) drops are also counted in the
-            // parent netem's dropped counter, so they are subtracted here.
+            let sent = a.netem_sent_pkts.saturating_sub(b.netem_sent_pkts);
+            let nd = a.netem_dropped.saturating_sub(b.netem_dropped);
             let td = a.tbf_dropped.saturating_sub(b.tbf_dropped);
-            drop += a.netem_dropped.saturating_sub(b.netem_dropped).saturating_sub(td);
+            offered += sent + nd;
+            drop += nd.saturating_sub(td);
             tbf += td;
         }
-        let offered = sent + drop;
         let link = if offered > 0 { drop as f64 / offered as f64 } else { 0.0 };
         Self {
             configured_path_loss: configured_pct / 100.0,
@@ -385,5 +391,58 @@ mod tests {
         assert!(ok.invalid_reason().is_none());
         let bad = LossCheck::compute(5.0, vec![q(0, 0)], vec![q(99_000, 1_000)]);
         assert!(bad.invalid_reason().is_some());
+    }
+
+    /// Real `tc -s qdisc show dev b1` in p2ps-m1 (kernel 6.18.65, iproute2 7.3.0) after 20000
+    /// probe packets at 7.7 Mbps into a 4 Mbps tbf, netem link loss 2.53206%. Probe receiver saw
+    /// 10157 lost of 20000. netem dropped 9844 = 505 own + 9339 tbf; Sent 10157 excludes tbf drops.
+    const REAL_B1: &str =
+        "qdisc netem 1: root refcnt 17 limit 100000 delay 20ms loss 2.53206% seed 21002
+ Sent 12613806 bytes 10157 pkt (dropped 9844, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+qdisc tbf 10: parent 1: rate 4Mbit burst 32Kb lat 100ms 
+ Sent 12613806 bytes 10157 pkt (dropped 9339, overlimits 113105 requeues 0) 
+ backlog 0b 0p requeues 0
+";
+    /// Same run, `dev a2` in p2ps-m2 (20 Mbps tbf, no tbf drops).
+    const REAL_A2: &str =
+        "qdisc netem 1: root refcnt 17 limit 100000 delay 20ms loss 2.53206% seed 21005
+ Sent 12225168 bytes 9846 pkt (dropped 313, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+qdisc tbf 10: parent 1: rate 20Mbit burst 32Kb lat 100ms 
+ Sent 12225168 bytes 9846 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+";
+
+    fn counters(raw: &str) -> QdiscCounters {
+        let (s, d, t) = parse_tc_stats(raw);
+        QdiscCounters {
+            netem_sent_pkts: s,
+            netem_dropped: d,
+            tbf_dropped: t,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn real_kernel_tbf_drops_are_in_parent_netem_dropped() {
+        assert_eq!(parse_tc_stats(REAL_B1), (10157, 9844, 9339));
+        assert_eq!(parse_tc_stats(REAL_A2), (9846, 313, 0));
+        let zero = QdiscCounters::default();
+        let one = LossCheck::compute(5.0, vec![zero.clone()], vec![counters(REAL_B1)]);
+        // 20000 probe packets + 1 background packet were offered to this netem.
+        assert_eq!(one.packets, 20_001);
+        assert_eq!(one.tbf_dropped, 9339);
+        assert!((one.measured_link_loss - 505.0 / 20_001.0).abs() < 1e-12);
+        // Within 1% relative of the configured per-qdisc 2.53206%. The old formula, whose
+        // denominator omitted tbf drops, gave 505 / 10662 = 4.74% here.
+        assert!((one.measured_link_loss - 0.0253206).abs() / 0.0253206 < 0.01);
+        let both = LossCheck::compute(
+            5.0,
+            vec![zero.clone(), zero],
+            vec![counters(REAL_B1), counters(REAL_A2)],
+        );
+        assert_eq!(both.packets, 20_001 + 10_159);
+        assert!((both.measured_link_loss - 818.0 / 30_160.0).abs() < 1e-12);
     }
 }
