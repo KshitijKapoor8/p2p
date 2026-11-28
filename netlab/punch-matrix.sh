@@ -2,13 +2,14 @@
 # H4 / M10 punch matrix. Run as:
 #   P2PS_NAT="1:eim 2:eim 3:edm 4:edm 5:eim-eif 6:eim-adf" netlab/session.sh 7 netlab/punch-matrix.sh <bin> <out_dir> <attempts> <transports...>
 # Rendezvous on public node 0. Each NAT pair x transport: fresh rendezvous, passive target + initiator,
-# <attempts> attempts each from fresh ports (fresh NAT mappings). Path: 80 ms RTT, 0% loss.
+# <attempts> attempts each from fresh ports (fresh NAT mappings). Path: 80 ms RTT, PUNCH_LOSS% loss (default 0).
 set -euo pipefail
 bin=$1 out=$2 n=$3; shift 3
 mkdir -p "$out"
 tls=$(mktemp -d)
 "$bin" punch --role gen-tls --tls-dir "$tls"
-netlab/shape.sh 80 0 random 100 100 100 1 >/dev/null
+# Optional path loss via PUNCH_LOSS (percent, random), default 0.
+netlab/shape.sh 80 "${PUNCH_LOSS:-0}" random 100 100 100 1 >/dev/null
 declare -A lab=([1]=eim [2]=eim [3]=edm [4]=edm [5]=eim-eif [6]=eim-adf)
 pairs="1,2 1,5 1,6 1,3 3,4 5,3 6,3"
 for t in "$@"; do for p in $pairs; do

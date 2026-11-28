@@ -322,3 +322,13 @@
 - **DESIGN §3:** `p2ps-rendezvous` now names `QuicTransport` and `TcpTransport` directly, for the `PunchTransport` helper impls. There is no match on transport kind, so this is accepted; DESIGN has been updated.
 - **M10 reporting:** TCP punch time depends on role (TLS client about 161 ms, server about 201 ms; QUIC about 82 ms). Report max(side A, side B) per attempt.
 - **THREATS:** the NATs here silently drop unsolicited SYNs. NATs that send RST or ICMP would hurt TCP simultaneous open more than UDP punching.
+
+## 2026-11-27 (resumed): H4 punch matrix, TCP vs QUIC (0% loss)
+- **Setup.** `results/h4-punch-v2`, build 9c1bbd7 (target-punch), NATs as before, 80 ms RTT, 0% loss, 20 attempts per pair per transport.
+- **Results.** Success is **identical for TCP and QUIC in every pair**:
+  - eim/eim, eim/eim-adf, eim/eim-eif, eim-adf/edm and eim-eif/edm: 20/20 for both, Wilson [0.84, 1].
+  - eim/edm and edm/edm: 0/20 for both, Wilson [0, 0.16].
+  - Side agreement: 0 disagreements in 140 attempt pairs per transport.
+  - Time to connection, the slower side's median: TCP **201.7 ms** (≈ 2.5 RTT: SYN crossing, then the TLS 1.3 handshake) against QUIC **82.4 ms** (≈ 1 RTT).
+- **H4 status (exploratory, this testbed):** "symmetric↔symmetric fails and falls back to relay for both transports" is supported. **"TCP simultaneous-open succeeds less often than UDP punching" is not supported** with silent-drop NATs at 0% loss, which is consistent with Trautwein et al. (RELATED_WORK §5). The hypothesis text is unchanged (frozen); the verdict goes in RESULTS.
+- **Next:** the same matrix at 5% loss (`PUNCH_LOSS=5`). TCP's 1 s initial SYN retransmission timer could make it miss the 5 s deadline more often than QUIC with its 3×PTO.
