@@ -43,3 +43,4 @@ Each threat below gives its mitigation and the residual risk that remains after 
 24. **UDP relay drops.** The QUIC arm's relay can drop datagrams under bursts that the qdisc loss check does not see. Any drop after pairing makes the run INVALID.
 25. **Endpoint-per-link in NAT runs** versus endpoint-per-node in flat runs: socket buffers differ in how they are shared. NAT and flat cells are never pooled.
 26. **Shared test PKI.** Every node, the rendezvous included, has the same cert and key, so a malicious rendezvous could MITM. This does not affect the measurements.
+27. **Arm-dependent bottleneck drops.** At 0% configured loss, QUIC arms see 2–3× TCP's tbf drop rate, which is self-induced loss from more aggressive queue filling. "0% loss" cells are therefore not loss-free for QUIC. Every M1 result is reported with per-arm tbf drop rates.

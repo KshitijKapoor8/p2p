@@ -45,6 +45,7 @@ class RunMetrics:
     src_upload_bytes: int  # M6: source data+ctrl bytes sent (last cumulative counters)
     invalid: list[str]
     cpu_peak: float
+    tbf_drop_rate: float = float("nan")  # bottleneck (tbf) drops / packets offered (review m75 B2)
     peers: list[PeerMetrics] = field(default_factory=list)
 
     @property
@@ -88,6 +89,9 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
     join = next(e["t"] for e in evs if e["ev"] == "join")
     n_chunks = cfg["stream_s"] * 1000 // cfg["chunk_ms"]
     run_end = next((e["t"] for e in evs if e["ev"] == "run_end"), end)
+    # Steady-state window (review m75 B1): every metric except M3/M9 excludes the warm-up.
+    ss_start = join + int(WARMUP_S * NS)
+    in_ss = lambda seq: ss_start <= pub(seq) <= end - delta  # noqa: E731
 
     rx: dict[int, int] = {}
     order: list[int] = []
@@ -102,17 +106,20 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
     for e in evs:
         ev = e["ev"]
         if ev == "chunk_rx":
-            if e["dup"]:
-                dup_bytes += e["size"]
-                continue
             s = e["seq"]
+            if e["dup"]:
+                if in_ss(s):
+                    dup_bytes += e["size"]
+                continue
             if s not in rx:
                 rx[s] = e["t"]
-                order.append(s)
-                uniq += e["size"]
-                hop_delay.setdefault(e["hop"], []).append((e["t"] - e["pub_ns"]) / NS)
+                if in_ss(s):
+                    order.append(s)
+                    uniq += e["size"]
+                    hop_delay.setdefault(e["hop"], []).append((e["t"] - e["pub_ns"]) / NS)
         elif ev == "ctrl_rx" and e["type"] in ("request", "buffermap"):  # M7 per DESIGN §8
-            ctrl_lat.append((e["t"] - e["sent_ns"]) / NS)
+            if e["t"] >= ss_start:
+                ctrl_lat.append((e["t"] - e["sent_ns"]) / NS)
         elif ev == "conn_up" and e["initiator"]:  # M9: dial side only (review N5)
             hs.append(e["handshake_ns"] / NS)
         elif ev == "play_start":
@@ -123,13 +130,16 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
             if e["seq"] >= n_chunks:  # end of stream, not a stall
                 stall_end_of_stream = e["t"]
                 continue
-            stalls += 1
             stall_open = e["t"]
         elif ev == "stall_end" and stall_open is not None:
-            stall_ns += e["t"] - stall_open
+            a = max(stall_open, ss_start)  # clip stalls to the steady-state window
+            if e["t"] > a:
+                stalls += 1  # stall overlapping the window counts once
+                stall_ns += e["t"] - a
             stall_open = None
-    if stall_open is not None:
-        stall_ns += run_end - stall_open
+    if stall_open is not None and run_end > max(stall_open, ss_start):
+        stalls += 1
+        stall_ns += run_end - max(stall_open, ss_start)
 
     # S_p: seqs with pub(s) >= join + warmup and pub(s) <= end - Δ, and published at all.
     counted = [s for s in range(n_chunks) if pub(s) >= join + WARMUP_S * NS and pub(s) <= end - delta]
@@ -144,17 +154,20 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
         else:
             dist.append(mx - s)
 
-    ctrl_bytes = 0
+    # M8 control bytes: delta of cumulative counters across the steady-state window.
     last_bytes: dict[int, dict] = {}
+    base_bytes: dict[int, int] = {}
     for e in evs:
         if e["ev"] == "bytes":
             last_bytes[e["neighbor"]] = e
-    ctrl_bytes = sum(b["ctrl_rx"] for b in last_bytes.values())
+            if e["t"] <= ss_start:
+                base_bytes[e["neighbor"]] = e["ctrl_rx"]
+    ctrl_bytes = sum(b["ctrl_rx"] - base_bytes.get(n, 0) for n, b in last_bytes.items())
 
     e2e = [(play[s] - pub(s)) / NS for s in counted if s in play]
     if stall_end_of_stream is not None:
         run_end = stall_end_of_stream
-    played_for = (run_end - play_start) if play_start else 0
+    played_for = (run_end - max(play_start, ss_start)) if play_start else 0
     return PeerMetrics(
         node=node,
         on_time=ok / len(counted) if counted else float("nan"),
@@ -201,6 +214,8 @@ def load_run(d: Path, slack_s: float = 0.0) -> RunMetrics:
         src_upload_bytes=src_upload(d / "src.jsonl"),
         invalid=list(m["invalid_reasons"]),
         cpu_peak=m["cpu"]["peak"],
+        tbf_drop_rate=(lc["tbf_dropped"] / lc["packets"]) if (lc := m.get("loss_check")) and lc.get("packets")
+        else float("nan"),
     )
     for f in sorted(d.glob("p*.jsonl")):
         evs = load_events(f)

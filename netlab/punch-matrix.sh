@@ -8,13 +8,27 @@
 set -euo pipefail
 bin=$1 out=$2 n=$3; shift 3
 mkdir -p "$out"
+# Provenance (review m75 B3): one manifest per matrix run.
+python3 - "$out/manifest.json" "$bin" "$n" "$*" <<'PY'
+import hashlib, json, os, subprocess, sys, time
+out, b, n, ts = sys.argv[1:]
+g = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout.strip()
+json.dump({"kind": "punch-matrix", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "git_sha": g("git", "rev-parse", "HEAD"), "git_dirty": bool(g("git", "status", "--porcelain", "--", "crates", "netlab")),
+           "bin": b, "bin_sha256": hashlib.sha256(open(b, "rb").read()).hexdigest(),
+           "attempts": int(n), "transports": ts.split(), "nat": os.environ.get("P2PS_NAT", ""),
+           "punch_loss_pct": float(os.environ.get("PUNCH_LOSS", "0")), "relay": os.environ.get("RELAY", "0") == "1",
+           "rtt_ms": 80, "shape_seed": 1, "punch_timeout_ms": 5000,
+           "pairs": os.environ.get("PAIRS", "1,2 1,5 1,6 1,3 3,1 3,4 5,3 3,5 6,3 3,6")}, open(out, "w"), indent=1)
+PY
 tls=$(mktemp -d)
 "$bin" punch --role gen-tls --tls-dir "$tls"
 # Optional path loss via PUNCH_LOSS (percent, random), default 0.
 netlab/shape.sh 80 "${PUNCH_LOSS:-0}" random 100 100 100 1 >/dev/null
 relay=(); [[ "${RELAY:-0}" == 1 ]] && relay=(--relay)
 declare -A lab=([1]=eim [2]=eim [3]=edm [4]=edm [5]=eim-eif [6]=eim-adf)
-pairs="1,2 1,5 1,6 1,3 3,4 5,3 6,3"
+# Cone-symmetric pairs run in both directions (review m75 B5). PAIRS overrides.
+pairs="${PAIRS:-1,2 1,5 1,6 1,3 3,1 3,4 5,3 3,5 6,3 3,6}"
 for t in "$@"; do for p in $pairs; do
   a=${p%,*} b=${p#*,}; np="${lab[$a]}/${lab[$b]}"; tag="${t}_${lab[$a]}-${lab[$b]}_n${a}n${b}"
   ip netns exec p2ps-n0 "$bin" punch --role rendezvous --transport "$t" --tls-dir "$tls" \

@@ -49,7 +49,7 @@ def main() -> None:
             "ctrl_lat_p95_ms": 1000 * r.pct("ctrl_lat_s", 95),
             "handshake_p50_ms": 1000 * r.pct("handshake_s", 50),
             "overhead": r.overhead, "src_upload_MB": r.src_upload_bytes / 1e6,
-            "topology": r.topology, "cpu_peak": r.cpu_peak, "invalid": "; ".join(r.invalid),
+            "topology": r.topology, "tbf_drop_pct": 100 * r.tbf_drop_rate, "cpu_peak": r.cpu_peak, "invalid": "; ".join(r.invalid),
         })
     with (OUT / "runs.csv").open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -84,6 +84,14 @@ def main() -> None:
             w = csv.DictWriter(f, fieldnames=list(summary[0]))
             w.writeheader()
             w.writerows(summary)
+
+    # Bottleneck (tbf) drop rate per arm per cell, reported next to M1 (review m75 B2).
+    print(f"\n{'cell':<26}{'arm':<18}  tbf drop % mean [min, max]")
+    for c in cells:
+        for t in arms:
+            v = [100 * x[t].tbf_drop_rate for (cc, _), x in by.items() if cc == c and t in x]
+            if v:
+                print(f"{str(c):<26}{t:<18}  {np.mean(v):.2f} [{min(v):.2f}, {max(v):.2f}]")
 
     # Paired contrasts for H1/H3 (review N6): multi-tcp, single-tcp, multi-single, multi-rr.
     contrasts = [("quic-multi", "tcp"), ("quic-single", "tcp"), ("quic-multi", "quic-single"),

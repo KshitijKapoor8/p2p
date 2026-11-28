@@ -433,3 +433,48 @@
   - the relay on node 0;
   - a peer-shaped relay link (future work);
   - a kernel L4 relay (future work).
+
+## 2026-11-27 (resumed): M75 review (docs/reviews/m75.md): 6 blocking items; corrections to earlier entries
+The review found 6 BLOCKING and 16 non-blocking items. **Earlier entries are corrected here, not edited.**
+
+**B5: corrections to my H4 claims**
+- **"Confirms the failures were an implementation artifact" was too strong.**
+  - Counting both sides, the pre-fix QUIC run had **95/100** two-sided successes on the 5 punchable pairs, not "56/60" (which was initiator view, 3 pairs). The fifth failure is eim-adf/edm, visible only on the target side.
+  - Post-fix is 100/100. Fisher one-sided p ≈ 0.06.
+  - The fix is plausible, and the failure signature matches it: the target succeeded while the initiator's kept connection was lost. But it is **not demonstrated**, and the quinn mechanism was not isolated.
+  - Status: "consistent with an implementation artifact; mechanism unconfirmed".
+- **"TCP has a fatter p90 under loss" is not supported.**
+  - P(time > 1 s) is 10/100 vs 8/100 (p = 0.40); P(> 1.2 s) is 9/100 vs 4/100 (p = 0.13).
+  - The percentiles I quoted came from an uncommitted script using a fragile index estimator. `analysis/punch.py` now computes two-sided, max-side, numpy-linear percentiles (printed only for n ≥ 20) and has `--compare` with Fisher tests.
+  - The only robust timing difference is the floor: TCP's median is ≈ 2.5 RTT against QUIC's ≈ 1–1.5 RTT, at both 0% and 5% loss.
+- **"H4 fully covered" was wrong.**
+  - Each cone–symmetric pair ran in one direction only.
+  - quic-multi was the only QUIC arm.
+  - The relay was tested only at 0% loss.
+  - `punch-matrix.sh` now runs cone–sym pairs both ways (PAIRS overridable) and writes a provenance manifest (git SHA, binary sha256, NAT map, loss, relay, seed, pairs).
+  - **B3:** the existing H4 directories have no manifest. They are labelled pre-provenance by `punch.py`, and the pre-fix QUIC data in `h4-punch-loss5` is labelled `PRE-FIX` through a committed table in `punch.py` (raw files untouched).
+  - **All H4 cells will be re-run** with provenance after the mini-sweep: both directions, 0/5% loss, relay on.
+
+**B1: warm-up is now excluded from every metric except M3/M9.**
+- M2, M5, M5b, M7 and M8 previously included warm-up.
+- Re-analysis of the 96 valid mini runs:
+  - M1 and M4: unchanged, as expected.
+  - Stall ratio: +0.003 mean.
+  - ctrl-latency p95: **+125 ms mean, up to +1.66 s.** Steady state is worse than warm-up, because queues build once the stream runs.
+  - Overhead (M8): +0.09 mean.
+
+**B2: bottleneck (tbf) drops differ by arm. This is a finding, now reported next to M1 in `plots.py`.**
+- At 0% configured loss, QUIC arms drop **1.1–1.3%** of packets at tbf, against **0.46–0.64%** for TCP (both bitrates, 5 seeds; ranges do not overlap).
+- At 2% loss: QUIC about 0.1–0.16%, TCP about 0.03–0.08%. At 5% loss: about 0 for all arms.
+- **Candidate causes (none tested yet):**
+  - Linux TCP's HyStart++ exits slow start earlier than quinn's Cubic (which has no HyStart).
+  - TCP Small Queues and qdisc backpressure on the sender host do not apply to UDP.
+  - Packet-size differences: QUIC fixed at 1472 B, TCP MSS with GRO/TSO off.
+- It matters for H2 (the 0% cell), because QUIC arms see self-induced loss that TCP does not. Added to THREATS #27.
+- **Next:** check whether quinn exposes HyStart; compare per-flow drop counts in a 2-node bulk test.
+
+**Non-blocking N (H3 premise):** in the 1200k/2% cell, QUIC-multi is **below** QUIC-single in 4/4 seeds checked by the reviewer (−0.05 to −0.64). This contradicts H3's premise that multiplexing helps. Recorded as a finding, to be investigated with the full sweep data. H3 text unchanged.
+
+**Still open:**
+- B4: the natverify raw JSON cited earlier is not on disk. Re-run natverify after the sweep and commit the evidence path.
+- B6: tests and clippy on the commit to be tagged, plus the PLAN's RTT 20 ms QUIC-multi smoke. Both wait until the sweep is idle.
