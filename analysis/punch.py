@@ -27,7 +27,7 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
 
 def main() -> None:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else "results/h4-punch")
-    agg = defaultdict(lambda: {"n": 0, "ok": 0, "ms": []})
+    agg = defaultdict(lambda: {"n": 0, "ok": 0, "ms": [], "relay_ok": 0, "relay_ms": []})
     for f in sorted(root.glob("*.jsonl")):
         parts = f.name.split(".")
         # initiator file: <tag>.p<a>.jsonl where tag ends with _n<a>n<b>
@@ -44,18 +44,25 @@ def main() -> None:
             if d["ok"]:
                 agg[key]["ok"] += 1
                 agg[key]["ms"].append(d["elapsed_ns"] / 1e6)
+            elif d.get("relay_ok"):
+                agg[key]["relay_ok"] += 1
+                agg[key]["relay_ms"].append(d["relay_elapsed_ns"] / 1e6)
     if not agg:
         sys.exit(f"no initiator records under {root}")
     OUT.mkdir(exist_ok=True)
     rows = []
-    print(f"{'transport':<14}{'nat pair (initiator/target)':<28}{'ok/n':>8}  success [Wilson 95%]   median ms")
+    print(f"{'transport':<14}{'nat pair (initiator/target)':<28}{'ok/n':>8}  success [Wilson 95%]   median ms   relayed  relay med ms")
     for (t, np_), v in sorted(agg.items()):
         lo, hi = wilson(v["ok"], v["n"])
         ms = sorted(v["ms"])
         med = ms[len(ms) // 2] if ms else float("nan")
+        rms = sorted(v["relay_ms"])
+        rmed = rms[len(rms) // 2] if rms else float("nan")
         rows.append({"transport": t, "nat_pair": np_, "ok": v["ok"], "n": v["n"],
-                     "success": v["ok"] / v["n"], "lo": lo, "hi": hi, "median_ms": med})
-        print(f"{t:<14}{np_:<28}{v['ok']:>4}/{v['n']:<3}  {v['ok'] / v['n']:.2f} [{lo:.2f}, {hi:.2f}]   {med:.1f}")
+                     "success": v["ok"] / v["n"], "lo": lo, "hi": hi, "median_ms": med,
+                     "relay_ok": v["relay_ok"], "relay_median_ms": rmed})
+        print(f"{t:<14}{np_:<28}{v['ok']:>4}/{v['n']:<3}  {v['ok'] / v['n']:.2f} [{lo:.2f}, {hi:.2f}]   {med:>7.1f}"
+              f"   {v['relay_ok']:>3}/{v['n'] - v['ok']:<3}  {rmed:.1f}")
     (OUT / "punch.json").write_text(json.dumps(rows, indent=1))
     print(f"\nwrote {OUT / 'punch.json'}")
 
