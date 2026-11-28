@@ -3,7 +3,7 @@
 use p2ps_metrics::{now_ns, EventLog};
 use p2ps_proto::{Chunk, Msg};
 use p2ps_rendezvous::client::{peer_attempt, register, AttemptSpec, Signaller};
-use p2ps_rendezvous::punch::{punch, spawn_acceptor, HELLO_TIMEOUT};
+use p2ps_rendezvous::punch::{punch, spawn_acceptor, PunchOutcome, PunchTransport, HELLO_TIMEOUT};
 use p2ps_rendezvous::server::{RdvConfig, Rendezvous, Report};
 use p2ps_rendezvous::signal::Signal;
 use p2ps_transport::quic::QuicTransport;
@@ -114,7 +114,9 @@ async fn exchange<C: Conn>(a: &C, b: &C, seq: u32) {
     assert!(got.contains(&Msg::Chunk(chunk(seq))));
 }
 
-async fn punch_flow<T: Transport>(kind: TransportKind) {
+/// `quic_kept`: QUIC always yields the dialed/accepted pair below; TCP may give either view
+/// (simultaneous open: both "dialed"; SYN reached the listener: dialed/accepted).
+async fn punch_flow<T: PunchTransport>(kind: TransportKind, quic_kept: bool) {
     let tls = TlsMaterial::generate().unwrap();
     let mut rdv = start_rdv::<T>(kind, &tls, RdvConfig::default()).await;
     let spec = |me, target| AttemptSpec {
@@ -152,8 +154,17 @@ async fn punch_flow<T: Transport>(kind: TransportKind) {
     assert_eq!(pa.method, "punched");
     assert_eq!(pa.transport, kind.name());
     // Tie-break: both keep the connection dialed by peer 1.
-    assert_eq!(pa.kept, Some("dialed"));
-    assert_eq!(pb.kept, Some("accepted"));
+    if quic_kept {
+        assert_eq!(pa.kept, Some("dialed"));
+        assert_eq!(pb.kept, Some("accepted"));
+    } else {
+        assert!(
+            !pa.closed_duplicate && !pb.closed_duplicate,
+            "one TCP 4-tuple"
+        );
+    }
+    assert_eq!(pa.remote_seen, Some(pa.remote_reflexive));
+    assert_eq!(pb.remote_seen, Some(pb.remote_reflexive));
     let (ca, cb) = (a.conn.unwrap(), b.conn.unwrap());
     exchange(&ca, &cb, 10).await;
     exchange(&cb, &ca, 11).await;
@@ -179,7 +190,17 @@ async fn punch_flow<T: Transport>(kind: TransportKind) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn punch_quic_multi() {
-    tokio::time::timeout(LIMIT, punch_flow::<QuicTransport>(TransportKind::QuicMulti))
+    tokio::time::timeout(
+        LIMIT,
+        punch_flow::<QuicTransport>(TransportKind::QuicMulti, true),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn punch_tcp() {
+    tokio::time::timeout(LIMIT, punch_flow::<TcpTransport>(TransportKind::Tcp, false))
         .await
         .unwrap();
 }
@@ -188,7 +209,7 @@ async fn punch_quic_multi() {
 async fn punch_quic_single() {
     tokio::time::timeout(
         LIMIT,
-        punch_flow::<QuicTransport>(TransportKind::QuicSingle),
+        punch_flow::<QuicTransport>(TransportKind::QuicSingle, true),
     )
     .await
     .unwrap();
@@ -228,6 +249,117 @@ async fn repeated_attempts_fresh_ports() {
         assert!(ports.insert(a.report.local.port()));
         assert!(ports.insert(b.report.local.port()));
     }
+}
+
+/// Two TCP endpoints punch each other directly (no rendezvous); `late` = id of the side that
+/// calls `punch` 300 ms after `at_ns`. Returns both outcomes after checking the link.
+async fn tcp_pair(
+    late: Option<u32>,
+) -> (
+    PunchOutcome<p2ps_transport::tcp::TcpConn>,
+    PunchOutcome<p2ps_transport::tcp::TcpConn>,
+) {
+    let tls = TlsMaterial::generate().unwrap();
+    let kind = TransportKind::Tcp;
+    let ta = Arc::new(
+        TcpTransport::bind(lo(), cfg(kind), tls.clone())
+            .await
+            .unwrap(),
+    );
+    let tb = Arc::new(TcpTransport::bind(lo(), cfg(kind), tls).await.unwrap());
+    let (acc_a, mut ia) = spawn_acceptor(ta.clone(), HELLO_TIMEOUT);
+    let (acc_b, mut ib) = spawn_acceptor(tb.clone(), HELLO_TIMEOUT);
+    let plan = PunchPlan {
+        at_ns: now_ns() + 30_000_000,
+        timeout_ms: 3000,
+    };
+    let delay = |id| async move {
+        if late == Some(id) {
+            tokio::time::sleep(Duration::from_millis(330)).await;
+        }
+    };
+    let (oa, ob) = tokio::join!(
+        async {
+            delay(1).await;
+            punch(&*ta, 1, 2, tb.local_addr(), plan, &mut ia).await
+        },
+        async {
+            delay(2).await;
+            punch(&*tb, 2, 1, ta.local_addr(), plan, &mut ib).await
+        },
+    );
+    acc_a.abort();
+    acc_b.abort();
+    let (ca, cb) = (oa.conn.as_ref().expect("a"), ob.conn.as_ref().expect("b"));
+    exchange(ca, cb, 20).await;
+    exchange(cb, ca, 21).await;
+    for o in [&oa, &ob] {
+        assert!(!o.closed_duplicate, "exactly one TCP connection per side");
+        assert!(o.elapsed_ns < 3_000_000_000, "{}", o.elapsed_ns);
+    }
+    assert_eq!(oa.remote_seen, Some(tb.local_addr()));
+    assert_eq!(ob.remote_seen, Some(ta.local_addr()));
+    (oa, ob)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_simultaneous_same_instant() {
+    let (a, b) = tokio::time::timeout(LIMIT, tcp_pair(None)).await.unwrap();
+    eprintln!("kept a={:?} b={:?}", a.kept, b.kept);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_higher_id_300ms_late() {
+    let (a, b) = tokio::time::timeout(LIMIT, tcp_pair(Some(2)))
+        .await
+        .unwrap();
+    // Peer 1's SYN reached peer 2's listener before peer 2 dialed.
+    assert_eq!(a.kept.map(|k| k.name()), Some("dialed"));
+    assert_eq!(b.kept.map(|k| k.name()), Some("accepted"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_lower_id_300ms_late() {
+    let (a, b) = tokio::time::timeout(LIMIT, tcp_pair(Some(1)))
+        .await
+        .unwrap();
+    // Peer 2's SYN reached peer 1's listener (peer 1 is TLS client there); peer 1 falls back.
+    assert_eq!(a.kept.map(|k| k.name()), Some("accepted"));
+    assert_eq!(b.kept.map(|k| k.name()), Some("dialed"));
+    assert!(a.dial_error.is_some());
+}
+
+/// Nobody listens at the TCP target (RST each time): retries until `timeout_ms`, then fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_unreachable_target_fails_after_timeout() {
+    let tls = TlsMaterial::generate().unwrap();
+    let dead = std::net::TcpListener::bind(lo())
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let t = Arc::new(
+        TcpTransport::bind(lo(), cfg(TransportKind::Tcp), tls)
+            .await
+            .unwrap(),
+    );
+    let (acc, mut inbound) = spawn_acceptor(t.clone(), HELLO_TIMEOUT);
+    let plan = PunchPlan {
+        at_ns: now_ns() + 10_000_000,
+        timeout_ms: 600,
+    };
+    let out = tokio::time::timeout(LIMIT, punch(&*t, 1, 2, dead, plan, &mut inbound))
+        .await
+        .unwrap();
+    acc.abort();
+    assert!(out.conn.is_none() && out.kept.is_none() && out.remote_seen.is_none());
+    assert_eq!(
+        p2ps_rendezvous::punch::method_for(out.conn.is_some()),
+        "relay-needed"
+    );
+    assert!(out.elapsed_ns >= 600_000_000, "{}", out.elapsed_ns);
+    assert!(out.elapsed_ns < 2_000_000_000, "{}", out.elapsed_ns);
+    let e = out.dial_error.unwrap_or_default();
+    assert!(e.contains("refused"), "{e}");
 }
 
 /// Nobody listens at the target: the punch gives up after `timeout_ms` with no connection.

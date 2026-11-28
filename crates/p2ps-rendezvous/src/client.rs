@@ -1,7 +1,7 @@
 //! Peer side of the rendezvous protocol: signalling connection, registration (reflexive address
 //! discovery over the data transport) and one complete punch attempt.
 
-use crate::punch::{hello, method_for, punch, spawn_acceptor, HELLO_TIMEOUT};
+use crate::punch::{hello, method_for, punch, spawn_acceptor, PunchTransport, HELLO_TIMEOUT};
 use crate::signal::{read_signal, write_signal, Signal};
 use p2ps_metrics::{Event, EventLog};
 use p2ps_transport::{Conn, PunchPlan, TlsMaterial, Transport, TransportConfig};
@@ -140,6 +140,9 @@ pub struct AttemptReport {
     pub local: SocketAddr,
     pub reflexive: SocketAddr,
     pub remote_reflexive: SocketAddr,
+    /// Remote address of the kept connection as seen here; equals `remote_reflexive` unless the
+    /// remote's NAT mapping for the punch differs from the one the rendezvous observed.
+    pub remote_seen: Option<SocketAddr>,
     pub error: Option<String>,
 }
 
@@ -167,7 +170,7 @@ pub struct Attempt<T: Transport> {
 
 /// Bind a fresh endpoint, register, (optionally) request the target, punch at the coordinated
 /// instant, emit `Event::Punch`, and report the result to the rendezvous.
-pub async fn peer_attempt<T: Transport>(
+pub async fn peer_attempt<T: PunchTransport>(
     sig: &mut Signaller,
     spec: &AttemptSpec,
     tcfg: TransportConfig,
@@ -220,6 +223,7 @@ pub async fn peer_attempt<T: Transport>(
             local: t.local_addr(),
             reflexive,
             remote_reflexive: raddr,
+            remote_seen: out.remote_seen,
             error: out.dial_error,
         };
         Ok::<_, io::Error>((report, out.conn))

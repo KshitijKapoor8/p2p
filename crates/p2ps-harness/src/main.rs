@@ -200,14 +200,12 @@ fn main() -> Result<()> {
                 cc: config::parse_cc(&cc)?,
                 ..Default::default()
             };
-            if cfg.kind == TransportKind::Tcp {
-                bail!("TCP simultaneous open is M100; punch mode supports the QUIC arms only");
-            }
             let (json, data) = (json.context("--json")?, data.context("--data")?);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
+            let tcp = cfg.kind == TransportKind::Tcp;
             rt.block_on(async move {
                 match role.as_str() {
                     "rendezvous" => {
@@ -215,8 +213,13 @@ fn main() -> Result<()> {
                             punch_timeout_ms: timeout_ms,
                             ..Default::default()
                         };
-                        punch::rendezvous::<QuicTransport>(json, data, cfg, &tls_dir, rc, secs)
-                            .await
+                        if tcp {
+                            punch::rendezvous::<TcpTransport>(json, data, cfg, &tls_dir, rc, secs)
+                                .await
+                        } else {
+                            punch::rendezvous::<QuicTransport>(json, data, cfg, &tls_dir, rc, secs)
+                                .await
+                        }
                     }
                     "peer" => {
                         let a = punch::PeerArgs {
@@ -230,7 +233,11 @@ fn main() -> Result<()> {
                             wait: std::time::Duration::from_secs(wait_s),
                             log: log.as_deref(),
                         };
-                        punch::peer::<QuicTransport>(a, cfg, &tls_dir).await
+                        if tcp {
+                            punch::peer::<TcpTransport>(a, cfg, &tls_dir).await
+                        } else {
+                            punch::peer::<QuicTransport>(a, cfg, &tls_dir).await
+                        }
                     }
                     _ => bail!("role must be rendezvous|peer|gen-tls"),
                 }

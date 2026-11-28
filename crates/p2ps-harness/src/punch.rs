@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use p2ps_metrics::{Event, EventLog};
 use p2ps_rendezvous::client::{peer_attempt, AttemptSpec, Signaller};
+use p2ps_rendezvous::punch::PunchTransport;
 use p2ps_rendezvous::server::{RdvConfig, Rendezvous};
 use p2ps_transport::{TlsMaterial, Transport, TransportConfig};
 use std::net::{IpAddr, SocketAddr};
@@ -56,7 +57,7 @@ pub struct PeerArgs<'a> {
     pub log: Option<&'a Path>,
 }
 
-pub async fn peer<T: Transport>(
+pub async fn peer<T: PunchTransport>(
     a: PeerArgs<'_>,
     tcfg: TransportConfig,
     tls_dir: &Path,

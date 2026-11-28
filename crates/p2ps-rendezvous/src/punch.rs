@@ -1,18 +1,68 @@
 //! Peer side of a coordinated punch (DCUtR-style, RELATED_WORK §4), generic over `Transport`.
 //!
-//! Both peers call `Transport::connect(other_reflexive, Some(plan))` at the same instant while
-//! their accept loops run. For QUIC the Initial packets are the punch packets and quinn retransmits
-//! them. Both sides may end up with a dialed AND an accepted connection to each other; the one
-//! DIALED by the lower peer id is kept and the other is closed ([`keep_dialed`]).
+//! Both peers dial each other's reflexive address at the same instant while their accept loops
+//! run. For QUIC the Initial packets are the punch packets and quinn retransmits them; each dial
+//! is its own connection, so both sides may end up with a dialed AND an accepted connection. For
+//! TCP the dial is a simultaneous open from the listening port: there is only ever one connection
+//! per pair (one 4-tuple), which both sides may see as "dialed", or which one side accepted.
+//!
+//! One rule covers both ([`punch`]): keep the connection DIALED BY THE LOWER PEER ID, and confirm
+//! it with one HELLO in each direction on it. A HELLO on a connection means "the sender uses this
+//! connection", and every HELLO on the kept connection is consumed here, so the application sees
+//! a clean connection. TLS roles on TCP: lower peer id = TLS client ([`PunchTransport`]).
 
 use p2ps_metrics::now_ns;
 use p2ps_proto::{Msg, Role};
+use p2ps_transport::quic::QuicTransport;
+use p2ps_transport::tcp::TcpTransport;
 use p2ps_transport::{Conn, PunchPlan, Transport};
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+/// The punch dial. `tls_client` is the TLS role rule (lower peer id = TLS client) for transports
+/// where a punched connection has no well-defined initiator (TCP simultaneous open).
+pub trait PunchTransport: Transport {
+    fn punch_connect(
+        &self,
+        remote: SocketAddr,
+        plan: PunchPlan,
+        tls_client: bool,
+    ) -> impl Future<Output = io::Result<Self::Conn>> + Send;
+}
+
+/// QUIC: every dial is a separate connection with its own client/server roles, so the rule is
+/// not needed; plain `connect` with the plan.
+impl PunchTransport for QuicTransport {
+    async fn punch_connect(
+        &self,
+        remote: SocketAddr,
+        plan: PunchPlan,
+        _tls_client: bool,
+    ) -> io::Result<Self::Conn> {
+        self.connect(remote, Some(plan)).await
+    }
+}
+
+/// TCP: simultaneous open with the TLS role fixed by peer id.
+impl PunchTransport for TcpTransport {
+    async fn punch_connect(
+        &self,
+        remote: SocketAddr,
+        plan: PunchPlan,
+        tls_client: bool,
+    ) -> io::Result<Self::Conn> {
+        self.connect_punch(remote, plan, tls_client).await
+    }
+}
+
+/// After the deadline, how long to wait for the dial's own give-up error (report only).
+const DEADLINE_GRACE: Duration = Duration::from_millis(100);
 
 /// How long an accepted connection may take to deliver its HELLO.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -103,22 +153,48 @@ pub struct PunchOutcome<C> {
     /// The single connection kept after the tie-break; `None` = punch failed.
     pub conn: Option<C>,
     pub kept: Option<Kept>,
-    /// `at_ns` .. first usable connection (dialed or accepted) on success; `at_ns` .. give-up
-    /// on failure.
+    /// `at_ns` .. first usable connection to the remote (dialed or accepted) on success;
+    /// `at_ns` .. give-up on failure.
     pub elapsed_ns: u64,
     /// A duplicate (the tie-break loser) was established and closed here.
     pub closed_duplicate: bool,
     /// Dial error, if the dial failed before the deadline.
     pub dial_error: Option<String>,
+    /// Remote address of the kept connection: the dialed address, or the source address our
+    /// `accept()` saw (then a check of the remote's mapping against its reflexive address).
+    pub remote_seen: Option<SocketAddr>,
+}
+
+/// Read the next message on `c`; it must be `remote_id`'s HELLO.
+async fn expect_hello<C: Conn>(c: &C, remote_id: u32) -> io::Result<()> {
+    match c.recv().await? {
+        Some(Msg::Hello { peer_id, .. }) if peer_id == remote_id => Ok(()),
+        Some(_) => Err(io::Error::other(format!(
+            "expected HELLO from {remote_id} first"
+        ))),
+        None => Err(io::Error::other("connection closed before HELLO")),
+    }
+}
+
+fn mark(t: &AtomicU64) {
+    let _ = t.compare_exchange(0, now_ns(), Relaxed, Relaxed);
 }
 
 /// Punch towards `remote_id` at `remote` per `plan`. `inbound` must be fed by an acceptor on the
 /// same transport ([`spawn_acceptor`]); inbound connections from other peers are closed.
 ///
-/// Waits for the preferred connection ([`keep_dialed`]) until `at_ns + timeout_ms`; if only the
-/// other one came up by then (or our dial failed), that one is kept instead. Both sides reach the
-/// same choice unless the preferred connection completes within a few ms of the deadline.
-pub async fn punch<T: Transport>(
+/// Lower id L decides, higher id H follows ([`keep_dialed`]):
+/// - L keeps its dialed connection, or, only if that dial failed, the connection accepted from
+///   H. L sends its HELLO only on the connection it keeps.
+/// - H keeps the first connection on which L's HELLO arrives: one accepted from L, or H's own
+///   dialed one (TCP simultaneous open, or L's fallback). H dials and sends HELLO as well.
+/// - Every kept connection carries exactly one HELLO each way; the side that did not dial a
+///   kept connection replies with a HELLO on it. L only reports success once H's HELLO arrived
+///   on the kept connection (confirmation), H once L's did.
+///
+/// Gives up at `at_ns + timeout_ms`. Known edge: if L's confirmation arrives within a few ms of
+/// the deadline, H may succeed and L fail.
+pub async fn punch<T: PunchTransport>(
     t: &T,
     me: u32,
     remote_id: u32,
@@ -130,43 +206,58 @@ pub async fn punch<T: Transport>(
     let deadline =
         tokio::time::Instant::now() + Duration::from_nanos(deadline_ns.saturating_sub(now_ns()));
     let port = t.local_addr().port();
+    let lower = keep_dialed(me, remote_id);
+    let (first_ns, dial_up) = (AtomicU64::new(0), AtomicBool::new(false));
     let dial = async {
-        let c = t.connect(remote, Some(plan)).await?;
+        let c = t.punch_connect(remote, plan, lower).await?;
+        mark(&first_ns);
+        dial_up.store(true, Relaxed);
         c.send_ctrl(&hello(me, port)).await?;
-        Ok::<_, std::io::Error>(c)
+        expect_hello(&c, remote_id).await?;
+        Ok::<_, io::Error>(c)
     };
     tokio::pin!(dial);
     let sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(sleep);
 
-    let prefer_dialed = keep_dialed(me, remote_id);
-    let (mut dialed, mut accepted) = (None, None);
-    let (mut dial_done, mut dial_error, mut first_ns) = (false, None, None);
+    let mut accepted: Option<(T::Conn, SocketAddr)> = None; // L only: fallback
+    let (mut dial_done, mut dial_error) = (false, None);
+    let mut chosen: Option<(T::Conn, Kept, SocketAddr)> = None;
     loop {
-        let preferred_up = if prefer_dialed {
-            dialed.is_some()
-        } else {
-            accepted.is_some()
-        };
-        let dial_failed_but_accepted = prefer_dialed && dial_done && accepted.is_some();
-        if preferred_up || dial_failed_but_accepted {
-            break;
+        if lower && dial_done {
+            if let Some((c, addr)) = accepted.take() {
+                match c.send_ctrl(&hello(me, port)).await {
+                    Ok(()) => chosen = Some((c, Kept::Accepted, addr)),
+                    Err(e) => {
+                        let d = dial_error.take().unwrap_or_default();
+                        dial_error = Some(format!("{d}; reply HELLO on accepted: {e}"));
+                    }
+                }
+                break;
+            }
         }
         tokio::select! {
             r = &mut dial, if !dial_done => {
                 dial_done = true;
                 match r {
                     Ok(c) => {
-                        first_ns.get_or_insert_with(now_ns);
-                        dialed = Some(c);
+                        chosen = Some((c, Kept::Dialed, remote));
+                        break;
                     }
                     Err(e) => dial_error = Some(e.to_string()),
                 }
             }
             Some(i) = inbound.recv() => {
-                if i.peer_id == remote_id && accepted.is_none() {
-                    first_ns.get_or_insert_with(now_ns);
-                    accepted = Some(i.conn);
+                if i.peer_id != remote_id || accepted.is_some() {
+                    i.conn.close();
+                    continue;
+                }
+                mark(&first_ns);
+                if lower {
+                    accepted = Some((i.conn, i.addr));
+                } else if i.conn.send_ctrl(&hello(me, port)).await.is_ok() {
+                    chosen = Some((i.conn, Kept::Accepted, i.addr));
+                    break;
                 } else {
                     i.conn.close();
                 }
@@ -174,28 +265,42 @@ pub async fn punch<T: Transport>(
             _ = &mut sleep => break,
         }
     }
-    let (keep, other, kept) = match (prefer_dialed, dialed, accepted) {
-        (true, Some(d), a) => (Some(d), a, Some(Kept::Dialed)),
-        (false, d, Some(a)) => (Some(a), d, Some(Kept::Accepted)),
-        (_, Some(d), None) => (Some(d), None, Some(Kept::Dialed)),
-        (_, None, Some(a)) => (Some(a), None, Some(Kept::Accepted)),
-        (_, None, None) => (None, None, None),
-    };
-    let closed_duplicate = other.is_some();
-    if let Some(o) = other {
-        o.close();
+    if chosen.is_none() && !dial_done {
+        // The transport gives up at the same deadline: collect its error for the report (a
+        // connection completing in this grace period is not used).
+        dial_error = Some(
+            match tokio::time::timeout(DEADLINE_GRACE, &mut dial).await {
+                Ok(Err(e)) => e.to_string(),
+                _ => "dial still pending at deadline".into(),
+            },
+        );
     }
-    let end = if keep.is_some() {
-        first_ns.unwrap_or_else(now_ns)
+    // Losers: an unused accepted connection is closed here, a pending dial when `dial` drops.
+    let closed_duplicate = match &chosen {
+        Some((_, Kept::Dialed, _)) => accepted.is_some(),
+        Some((_, Kept::Accepted, _)) => dial_up.load(Relaxed),
+        None => false,
+    };
+    if let Some((c, _)) = accepted {
+        c.close();
+    }
+    let first = first_ns.load(Relaxed);
+    let end = if chosen.is_some() && first > 0 {
+        first
     } else {
         now_ns()
     };
+    let (conn, kept, remote_seen) = match chosen {
+        Some((c, k, a)) => (Some(c), Some(k), Some(a)),
+        None => (None, None, None),
+    };
     PunchOutcome {
-        conn: keep,
+        conn,
         kept,
         elapsed_ns: end.saturating_sub(plan.at_ns),
         closed_duplicate,
         dial_error,
+        remote_seen,
     }
 }
 
