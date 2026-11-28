@@ -400,3 +400,15 @@
   - The relay is wired only into the punch harness, not into `run` / peer overlays. The relayed share of stream bytes in real runs (M10) needs that integration.
   - Not yet run at 20 attempts per cell or under loss.
   - There is no relay rate limiting: the relay node's access link (node 0, tbf) is the only cap, and it is shared by every relayed session.
+
+## 2026-11-27 (resumed): H4 matrix with relay fallback (0% loss, 20 attempts)
+- **Setup.** `results/h4-relay`, build 6031f54 (target-punch), `RELAY=1`, 80 ms RTT, 0% loss. Workspace tests all pass on the merged tree.
+- **Results.** Every attempt in all 7 NAT pairs, for both transports, ended with a usable connection (280/280).
+  - **Punched:** the 5 EIM-family pairs, 20/20 each for TCP and QUIC. Times as before: QUIC 81.6 / 121.6 ms, TCP 161.7 / 201.7 ms.
+  - **Relayed:** eim/edm and edm/edm, 20/20 each for both transports.
+  - Median from the punch deadline to a usable relayed connection: QUIC ~545 ms, TCP ~524 ms.
+  - **So for symmetric NAT pairs, the 5 s punch timeout dominates connection time on both transports.** A shorter punch deadline is the obvious lever, and it is not transport-specific.
+- **H4 (exploratory) is now fully covered on this testbed:**
+  - The relay-fallback part is supported: symmetric↔symmetric and cone↔symmetric (eim/edm) need the relay, and the relay always works.
+  - The TCP-less-often part is not supported.
+- **Open:** the relay is not yet in the streaming `run` path, so M10 "relayed bytes / total" exists only for punch sessions. That needs the harness NAT integration (architect).
