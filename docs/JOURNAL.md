@@ -277,3 +277,8 @@
   - Pairs involving EDM succeed only when the other side filters by address or not at all (ADF/EIF). That costs about 0.5 RTT extra, because the first Initial toward the EDM side's predicted port is lost and the retransmission or reverse path completes.
   - An EIM-APDF target behind an EDM peer fails: the EDM side's new external port never matches what the APDF filter allows.
 - **Limits.** 0% loss only, and a single host. Mapping lifetimes are not exercised. The TCP half of H4 (simultaneous open) is in progress.
+
+## 2026-11-27 (resumed): A dev build invalidated one sweep run (the integrity check worked)
+- **What happened.** `results/mini/tcp_br600k_loss0_rtt80_random_s1` peaked at 100% host CPU and was flagged INVALID by the harness. The cause was my concurrent `nice -n 19 cargo build -j 2` of the punch binary: nice does not limit rustc's internal threads.
+- **Policy.** While a sweep runs, any other work is pinned to 2 cores (`taskset -c 14,15`). The run stays on disk, flagged. It will be re-run into a separate output root after the sweep and paired by seed. Nothing is deleted.
+- **Added:** the client–server baseline as `topology = "star"` (every peer's only neighbor is the source; same transport, same peer code; cell id gains `_star`), and M6 source upload bytes in the analysis (`src_upload_MB`).

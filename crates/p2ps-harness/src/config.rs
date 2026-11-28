@@ -23,6 +23,10 @@ pub struct RunConfig {
     pub bitrate_bps: u64,
     pub cov: f64,
     pub join_spread_ms: u64,
+    /// "mesh" (default; seeded k-regular-ish P2P overlay) or "star" (client-server baseline:
+    /// every peer's only neighbor is the source; same transport, same peer code).
+    #[serde(default = "default_topology")]
+    pub topology: String,
     pub peer: PeerParams,
     pub transport_params: TransportParams,
     pub net: NetConfig,
@@ -67,6 +71,10 @@ pub struct NetConfig {
     pub src_up_mbps: f64,
 }
 
+fn default_topology() -> String {
+    "mesh".into()
+}
+
 impl RunConfig {
     pub fn load(p: &Path) -> Result<Self> {
         let s = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
@@ -82,6 +90,9 @@ impl RunConfig {
         if self.net.mode == "loopback" && (self.net.loss_pct > 0.0 || self.net.rtt_ms > 0) {
             bail!("loopback mode cannot emulate loss/RTT; set them to 0 or use netlab");
         }
+        if !matches!(self.topology.as_str(), "mesh" | "star") {
+            bail!("topology must be mesh|star");
+        }
         if !matches!(self.net.mode.as_str(), "loopback" | "netlab") {
             bail!("net.mode must be loopback|netlab");
         }
@@ -90,8 +101,9 @@ impl RunConfig {
 
     pub fn cell_id(&self) -> String {
         format!(
-            "{}_br{}k_loss{}_rtt{}_{}_s{}",
+            "{}{}_br{}k_loss{}_rtt{}_{}_s{}",
             self.transport,
+            if self.topology == "star" { "_star" } else { "" },
             self.bitrate_bps / 1000,
             self.net.loss_pct,
             self.net.rtt_ms,

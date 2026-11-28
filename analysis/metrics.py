@@ -41,6 +41,8 @@ class RunMetrics:
     rtt: int
     burst: str
     bitrate: int
+    topology: str
+    src_upload_bytes: int  # M6: source data+ctrl bytes sent (last cumulative counters)
     invalid: list[str]
     cpu_peak: float
     peers: list[PeerMetrics] = field(default_factory=list)
@@ -69,7 +71,9 @@ class RunMetrics:
 
     @property
     def cell(self) -> tuple:
-        return (self.bitrate // 1000, self.loss, self.rtt, self.burst)
+        return (self.bitrate // 1000, self.loss, self.rtt, self.burst) + (
+            (self.topology,) if self.topology != "mesh" else ()
+        )
 
 
 def load_events(p: Path) -> list[dict]:
@@ -171,6 +175,17 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
     )
 
 
+def src_upload(p: Path) -> int:
+    """M6: total bytes the source sent (data + control), from its last per-neighbor counters."""
+    if not p.exists():
+        return 0
+    last: dict[int, dict] = {}
+    for e in load_events(p):
+        if e["ev"] == "bytes":
+            last[e["neighbor"]] = e
+    return sum(b["data_tx"] + b["ctrl_tx"] for b in last.values())
+
+
 def load_run(d: Path, slack_s: float = 0.0) -> RunMetrics:
     m = json.loads((d / "manifest.json").read_text())
     cfg = m["config"]
@@ -182,6 +197,8 @@ def load_run(d: Path, slack_s: float = 0.0) -> RunMetrics:
         rtt=cfg["net"]["rtt_ms"],
         burst=cfg["net"]["burst"],
         bitrate=cfg["bitrate_bps"],
+        topology=cfg.get("topology", "mesh"),
+        src_upload_bytes=src_upload(d / "src.jsonl"),
         invalid=list(m["invalid_reasons"]),
         cpu_peak=m["cpu"]["peak"],
     )

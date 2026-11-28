@@ -281,7 +281,15 @@ fn run(rc: &RunConfig, config_path: &Path, out: &Path) -> Result<PathBuf> {
     TlsMaterial::generate()?.save(&dir)?;
 
     let n = rc.n_peers + 1;
-    let graph = p2ps_rendezvous::build_graph(n, rc.k, rc.k_src, rc.seed);
+    let graph = match rc.topology.as_str() {
+        "star" => p2ps_rendezvous::Graph {
+            n,
+            adj: (0..n)
+                .map(|i| if i == 0 { (1..n).collect() } else { vec![0] })
+                .collect(),
+        },
+        _ => p2ps_rendezvous::build_graph(n, rc.k, rc.k_src, rc.seed),
+    };
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rc.seed ^ 0x101e_0001);
     let base = now_ns() + 2_000_000_000; // time for processes to start
     let t0 = base;

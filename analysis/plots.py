@@ -48,7 +48,8 @@ def main() -> None:
             "e2e_p99": r.pct("e2e_s", 99), "startup_s": r.startup, "stall_ratio": r.stall_ratio,
             "ctrl_lat_p95_ms": 1000 * r.pct("ctrl_lat_s", 95),
             "handshake_p50_ms": 1000 * r.pct("handshake_s", 50),
-            "overhead": r.overhead, "cpu_peak": r.cpu_peak, "invalid": "; ".join(r.invalid),
+            "overhead": r.overhead, "src_upload_MB": r.src_upload_bytes / 1e6,
+            "topology": r.topology, "cpu_peak": r.cpu_peak, "invalid": "; ".join(r.invalid),
         })
     with (OUT / "runs.csv").open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
