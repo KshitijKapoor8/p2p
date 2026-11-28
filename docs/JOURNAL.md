@@ -505,8 +505,13 @@ The review found 6 BLOCKING and 16 non-blocking items. **Earlier entries are cor
 - **Bug 2 (punch deadline).** Tokio timers fire up to about 1 ms late. A connection completing in that slop on one side only made the two sides disagree, one "punched" and one giving up. That is the documented tie-break edge, but with `punch_timeout_ms = 0` on loopback it hit almost every run (TCP 0-1 and QUIC-single 1-2 were lost in the first `nat-loopback` runs, kept in `results/natlo-prefix`).
   - Fix: the deadline is now checked on every completion (dial, inbound, L's fallback). A completion at or after the deadline is a give-up, and the connection is closed after LOSER_GRACE.
   - This makes "success within the timeout" strict. Punch-matrix successes were 80–200 ms against a 5 s deadline, so the H4 data are unaffected.
+- **Bug 3 (provenance, pre-existing, affects every manifest so far).** `crates/p2ps-harness/build.rs` ran `git status --porcelain -- crates Cargo.toml Cargo.lock` in the package dir, which is where Cargo runs build scripts. Git pathspecs are relative to the cwd, so they matched nothing and **`git_dirty` was always false**.
+  - Its `rerun-if-changed` on `.git/HEAD` and `.git/index` also missed unstaged edits, and those paths do not exist in a worktree, where `.git` is a file.
+  - Fixed (2780dc3): status now runs from the repo root, with reruns via `--git-path` and on any source change. Checked: an uncommitted build.rs gave `dirty=true`, the commit after it `false`.
+  - **Consequence: `git_dirty: false` in earlier manifests, including the running sweep's, proves nothing.** Only `git_sha` is reliable, and only if the build was made from a clean tree.
+  - My first smoke binary recorded "08f4767, clean" but contained the then-uncommitted harness code, committed unchanged as dbd2290/00cdd90. Those runs (`results/nat-smoke`, `results/natlo`, `results/flat-new`) are kept. All numbers below are from the reruns with the clean 2780dc3 build (`results/nat-smoke-v2`, `results/natlo-v2`).
 - **Loopback** (`configs/nat-loopback.toml`, all 10 edges forced through the relay): quic-multi, quic-single and tcp each had 10/10 edges relayed, every edge up about 19.8 s before t0, on-time 1.0, 0 relay drops, and only the loopback INVALID reason. Wire relay bytes / app bytes received: QUIC 1.06, TCP 1.01.
-- **Netlab smoke** (`configs/nat-netlab-smoke.toml`, `P2PS_RELAY=1 P2PS_NAT="1:eim 2:edm 3:edm 4:eim-eif"`, 5 nodes, complete graph of 10 edges, 80 ms, 0% loss, 30 s, seed 1; raw data in this worktree's `results/nat-smoke/`). All three arms are **valid** (no INVALID reason) with on-time 1.0, and every arm got the same edge methods:
+- **Netlab smoke** (`configs/nat-netlab-smoke.toml`, `P2PS_RELAY=1 P2PS_NAT="1:eim 2:edm 3:edm 4:eim-eif"`, 5 nodes, complete graph of 10 edges, 80 ms, 0% loss, 30 s, seed 1; build 2780dc3, raw data in this worktree's `results/nat-smoke-v2/`). All three arms are **valid** (no INVALID reason) with on-time 1.0, and every arm got the same edge methods:
 
   | pair | edges | method |
   |---|---|---|
@@ -515,7 +520,7 @@ The review found 6 BLOCKING and 16 non-blocking items. **Earlier entries are cor
   | eim/edm, edm/edm | 1-2, 1-3, 2-3 | relayed, as H4 predicts |
   | **none/edm** | **0-2, 0-3** | **relayed (not expected, see finding 1)** |
 
-  - The last edge was up about 13.7 s before t0. Punch give-up → usable relay: QUIC about 326 ms, TCP about 304 ms. There were 5 relay sessions per arm with 0 drops after pairing.
+  - The last edge was up 13.6–13.8 s before t0. Punch give-up → usable relay: QUIC about 326 ms, TCP about 304 ms. There were 5 relay sessions per arm with 0 drops after pairing.
   - **M10, primary** (receiver-side relayed / total app bytes, steady-state window): quic-multi 0.520, quic-single 0.513, tcp 0.514. **Secondary** (wire relay bytes / app bytes received, whole run): QUIC 0.520, TCP 0.497.
 - **Finding 1: the punch tie-break is order-dependent. A public (or full-cone) lower id cannot punch an EDM higher id.**
   - The lower id L keeps its own dial. It adopts the connection it accepted only if that dial *fails* before the deadline.
@@ -527,16 +532,16 @@ The review found 6 BLOCKING and 16 non-blocking items. **Earlier entries are cor
   - Until then, NAT runs relay more edges than the NAT types need (here 5/10 instead of 3/10), equally in every arm.
 - **Finding 2: pre-join control messages inflate M7 in NAT runs.**
   - Links exist before either end joins, so an earlier joiner's BUFFERMAP/HAVE to a not-yet-joined neighbor waits in the transport until that neighbor joins and starts reading. In flat runs no such link exists yet.
-  - In the smoke these are 63 of 3140 M7 samples (2%), with latencies up to 2.5 s. They dominate the tail.
+  - In the smoke these are 60–63 of about 3140 M7 samples per arm (2%), with latencies up to 2.5 s. They dominate the tail.
 
     | arm | M7 p99, all samples | M7 p99, excluding `sent_ns < receiver join` |
     |---|---|---|
-    | quic-multi | 771 ms | 149 ms |
-    | quic-single | 842 ms | 575 ms |
-    | tcp | 790 ms | 502 ms |
+    | quic-multi | 770 ms | 154 ms |
+    | quic-single | 826 ms | 531 ms |
+    | tcp | 797 ms | 521 ms |
 
   - Paired arms are affected alike, but the artifact masks most of the arm difference in the M7 tail. **M7 from NAT runs must exclude `ctrl_rx` with `sent_ns` before the receiver's join** (analysis), or the peer must defer the non-initiator's link activation. This is an architect / methodology decision. Not done here.
-- **Flat regression.** `configs/smoke-loopback.toml`, seed 1, all three arms, run with the base build (74e3f7f, built separately) and with this branch.
+- **Flat regression.** `configs/smoke-loopback.toml`, seed 1, all three arms, run with the base build (74e3f7f, built separately) and with this branch. The branch build here is the first one. It differs from 2780dc3 only in build.rs provenance, not in run behaviour.
   - Identical: on-time (1.0), INVALID reasons, graph, join offsets, end − t0, dial lists, chunk sizes, `conn_up` counts (42 direct), and `bytes.relayed` = 0 everywhere. There is no `nat` section in the manifest.
   - The new spec fields are inert in flat runs (`rdv: null`, `edges: []`).
   - Only `conn_down` counts differ (1–5). All of them fall within 4 ms after `end_ns`: teardown races between nodes closing, present in the base build too.
