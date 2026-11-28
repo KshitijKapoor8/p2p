@@ -7,7 +7,8 @@
 //! [`TcpTransport::connect_punch`]. With a punch, "who called connect" no longer says who is the
 //! TLS client (both did, or the peer's SYN reached our listener), so the TLS role is passed in by
 //! the caller (rule used by `p2ps-rendezvous`: lower peer id = TLS client) and is also applied to
-//! an inbound connection from the punch target.
+//! an inbound connection from the punch target, or from another port of the target's IP if every
+//! registered target on that IP has the same role (EDM NAT remapped the source port).
 //!
 //! Relay fallback (M100): [`TcpTransport::connect_relay`] dials a splice relay, writes a session
 //! token, and runs TLS end-to-end through it with the same explicit role rule.
@@ -81,13 +82,27 @@ impl PunchRoles {
         self.changed.notify_waiters();
     }
 
+    /// Registered role for `remote`: the exact (ip, port) entry if live; otherwise the role of
+    /// the live entries for `remote`'s IP if they all agree (an EDM NAT remapped the peer's
+    /// source port, so its SYN arrives from a port we never registered); otherwise `None` (the
+    /// peek path). Without the IP fallback both TLS ends wait for each other's first flight
+    /// (JOURNAL 2026-11-28, punch tie-break v2).
     fn get(&self, remote: SocketAddr) -> Option<bool> {
         let now = now_ns();
         let m = self.roles.lock().unwrap();
-        m.get(&remote).filter(|(_, u)| *u > now).map(|(c, _)| *c)
+        if let Some((c, _)) = m.get(&remote).filter(|(_, u)| *u > now) {
+            return Some(*c);
+        }
+        let mut same_ip = m
+            .iter()
+            .filter(|(a, (_, u))| a.ip() == remote.ip() && *u > now)
+            .map(|(_, (c, _))| *c);
+        let first = same_ip.next()?;
+        same_ip.all(|c| c == first).then_some(first)
     }
 
-    /// TLS role for an accepted connection: the registered punch role if any; otherwise server
+    /// TLS role for an accepted connection: the registered punch role if any ([`Self::get`],
+    /// with its IP fallback); otherwise server
     /// as soon as the remote sends something (its ClientHello: the normal, non-punch case), or
     /// client if a punch to `remote` registering us as client starts first.
     async fn accept_role(&self, tcp: &TcpStream, remote: SocketAddr) -> bool {
@@ -451,6 +466,43 @@ mod tests {
         assert_eq!(r.get(b), None, "expired");
         r.set(a, false, now_ns() + 1_000_000_000);
         assert_eq!(r.get(a), Some(false));
+    }
+
+    /// T9: an unregistered port of a registered IP gets that IP's role if it is unambiguous.
+    #[test]
+    fn roles_ip_fallback() {
+        let r = PunchRoles::default();
+        let live = now_ns() + 1_000_000_000;
+        let at = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        r.set(at("10.0.0.1:5"), true, live);
+        assert_eq!(r.get(at("10.0.0.1:6")), Some(true), "IP fallback");
+        assert_eq!(r.get(at("10.0.0.2:5")), None, "other IP: peek path");
+        // A second live entry for the IP with the opposite role: exact still wins, the rest
+        // is ambiguous.
+        r.set(at("10.0.0.1:7"), false, live);
+        assert_eq!(r.get(at("10.0.0.1:5")), Some(true), "exact beats fallback");
+        assert_eq!(r.get(at("10.0.0.1:7")), Some(false), "exact beats fallback");
+        assert_eq!(r.get(at("10.0.0.1:6")), None, "mixed roles: peek path");
+        // Same role on every live entry: unambiguous again.
+        r.set(at("10.0.0.1:7"), true, live);
+        assert_eq!(r.get(at("10.0.0.1:6")), Some(true));
+        // Expired entries are ignored, by the exact match and by the fallback.
+        let r = PunchRoles::default();
+        r.set(at("10.0.0.3:5"), false, now_ns().saturating_sub(1));
+        r.set(at("10.0.0.3:6"), true, live);
+        assert_eq!(
+            r.get(at("10.0.0.3:5")),
+            Some(true),
+            "expired exact: fallback"
+        );
+        assert_eq!(
+            r.get(at("10.0.0.3:9")),
+            Some(true),
+            "expired entry not mixed in"
+        );
+        let r = PunchRoles::default();
+        r.set(at("10.0.0.4:5"), true, now_ns().saturating_sub(1));
+        assert_eq!(r.get(at("10.0.0.4:6")), None, "only expired: peek path");
     }
 
     /// Both sides punch at the same instant with opposite TLS roles: one working connection each.
