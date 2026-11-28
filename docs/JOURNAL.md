@@ -478,3 +478,13 @@ The review found 6 BLOCKING and 16 non-blocking items. **Earlier entries are cor
 **Still open:**
 - B4: the natverify raw JSON cited earlier is not on disk. Re-run natverify after the sweep and commit the evidence path.
 - B6: tests and clippy on the commit to be tagged, plus the PLAN's RTT 20 ms QUIC-multi smoke. Both wait until the sweep is idle.
+
+## 2026-11-27 (resumed): Cubic is not identical across arms: Linux has HyStart, quinn 0.11.19 does not
+- **Evidence.** `/sys/module/tcp_cubic/parameters/hystart = 1` on the host (and therefore in every netns, since it is a module parameter). `quinn-proto-0.11.19/src/congestion/cubic.rs` has plain slow start until loss and no HyStart.
+- **This is the leading explanation for B2**, QUIC's 2–3× tbf drop rate at 0% loss: QUIC overshoots the bottleneck queue at each slow start, while TCP exits slow start on delay increase. It would also explain QUIC arms reaching higher bulk goodput (≈ +11%), since a more aggressive start gives more throughput at a lossy start.
+- **Fairness status.** CLAUDE.md requires "same congestion control". The algorithm family matches; the slow-start exit rule does not. This must be stated in THREATS (#28) and every RESULTS claim.
+- **Options considered:**
+  - (a) Disable HyStart on the host: `echo 0 | sudo tee /sys/module/tcp_cubic/parameters/hystart`. This makes both arms "Cubic without HyStart". It is host-wide and **needs real root** (not possible from our user namespace), so it is the user's action.
+  - (b) Implement HyStart++ (RFC 9406) in a custom quinn controller. That changes the QUIC stack under study and is a bigger effort.
+  - (c) The BBR sensitivity sweep, which avoids the question for the BBR arms.
+- **Decision.** Keep the mini-sweep data as is (flagged as HyStart-asymmetric). Before the full core sweep, ask the user to apply (a), and run a paired 0%/2% check with HyStart on and off to measure the effect on M1 and tbf drops. (b) is future work. Record `tcp_cubic.hystart` in every manifest (harness change, queued for after the sweep).
