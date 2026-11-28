@@ -195,3 +195,61 @@
 - **Failure.** After `timeout_ms` (default 5000, M10) result = `fail`, method = `relay-needed`; relay itself is M100. TCP simultaneous open is M100: the harness punch mode refuses `--transport tcp` (the library code is transport-generic so it slots in).
 - **Fresh mapping per attempt.** Each attempt binds a new endpoint on port 0, so every attempt gets a new NAT mapping.
 - **Not yet done.** No test under netns/NAT here (a separate worktree is building NAT emulation); loopback tests only. `p2ps-rendezvous` now depends on `p2ps-transport` (trait use) and `p2ps-metrics`; DESIGN §3's dependency column still lists only proto and metrics, for the architect to update.
+## 2026-11-27: NAT emulation in netlab for H4 / M75 (verified, ALL PASS)
+- **What.** Added an opt-in NAT mode to `netlab/up.sh`: `P2PS_NAT="<i>:<type> ..."`, with type one of `eim | edm | eim-adf | eim-eif`.
+  - A NATed node gets a gateway netns `p2ps-g<i>` between `p2ps-n<i>` (now 192.168.i.2/24) and `p2ps-m<i>`. The gateway's public side keeps 10.0.0.(10+i), so the access netns and `shape.sh` are untouched.
+  - Node 0 gets a second address 10.0.1.10 for the reflector.
+  - New files: `netlab/natprobe.py` (reflector, UDP/TCP classification client, punch client) and `netlab/natverify.sh`. Topology details are in DESIGN §9.
+- **Why.** H4 and M10 need NAT classes whose behaviour is measured, not assumed (rule: never trust a NAT label).
+- **Flat mode unchanged.** With `P2PS_NAT` unset or empty, a normalised dump of the 4-node state is byte-identical to the one from the previous `up.sh`. The dump covered links, addresses, routes, sysctls, nft rulesets, offloads and qdiscs.
+- **Design decisions** (alternatives considered):
+  - **EIF.** I used a dynamic nft set of ports the node has sent from (120 s, refreshed by outbound packets) that gates a prerouting `dnat`. The rejected alternative was a blanket 1:1 dnat (a "DMZ host"). That accepts inbound traffic on ports never used outbound, which is more permissive than a full cone and would inflate punch success.
+    - An ad-hoc check confirmed the gating: n7 → n3:41000 with no prior outbound from that port was dropped. After n3 sent from 41001 to n0, an n7 → n3:41001 packet was received.
+  - **eim-adf (restricted cone).** Added because it is cheap with the same set mechanism (key: remote IP . source port). The ad-hoc check was correct: an uncontacted IP was dropped, while the contacted IP from a different port was received.
+  - **Silent drop of unsolicited inbound** (input chain on the public interface).
+    - Without it, the gateway's own stack answers an early punch packet with ICMP or RST and confirms a conntrack entry. Its tuple collides with the node's later outbound mapping to the same peer, so Linux NAT remaps the source port and EIM breaks exactly when punching.
+    - The drop happens before conntrack confirmation, so no entry survives. It also matches RFC 5382 REQ-4 for TCP simultaneous open.
+  - **Probe test order.** Filtering is tested first, from the same socket, before ip2 or port P+1 has ever been contacted. In RFC 5780's order (mapping first), the mapping test to (ip2, P+1) creates the very conntrack or set state that would admit the later "change IP and port" reply, so APDF and ADF would be misread as EIF.
+- **Result** (`P2PS_NAT="1:eim 2:edm 3:eim-eif 4:eim 5:edm 6:eim-adf" netlab/session.sh 9 netlab/natverify.sh`; nodes 7 and 8 flat; worktree HEAD 87ad37e plus these changes; JSON in `results/netlab-natverify/natverify-20261128T021715Z.json`):
+
+  | node | label | UDP mapping exp / meas | UDP filtering exp / meas | port preserved | TCP mapping exp / meas | verdict |
+  |---|---|---|---|---|---|---|
+  | 1 | eim | EIM / EIM | APDF / APDF | yes | EIM / EIM | PASS |
+  | 2 | edm | APDM / APDM | APDF / APDF | no | APDM / APDM | PASS |
+  | 3 | eim-eif | EIM / EIM | EIF / EIF | yes | EIM / EIM | PASS |
+  | 4 | eim | EIM / EIM | APDF / APDF | yes | EIM / EIM | PASS |
+  | 5 | edm | APDM / APDM | APDF / APDF | no | APDM / APDM | PASS |
+  | 6 | eim-adf | EIM / EIM | ADF / ADF | yes | EIM / EIM | PASS |
+
+  - **Reachability (17 ping checks, all PASS).** Flat ↔ n0, flat ↔ flat and NATed → n0 all work. n0 → NATed public address (unsolicited) fails, as expected.
+  - **UDP hole punch.** Each side uses one socket, learns the peer's reflexive address from the reflector, and sends every 50 ms. Peer-reflexive addresses are learned the way ICE does. Success means two-way within 5 s. All 15 pairs matched the expectation:
+    - Any EIM ↔ EIM pair succeeded (eim / eim-adf / eim-eif in all combinations).
+    - EDM ↔ eim-eif and EDM ↔ eim-adf succeeded: the EIM side admits the EDM side's fresh port, because its filter is not port-dependent.
+    - EDM ↔ eim (APDF) failed, in 4 of 4 pairs.
+    - EDM ↔ EDM failed (1 of 1 pair).
+    - Times to success were 0.1–151 ms unshaped. These reflect the 50 ms send cadence and the start skew between the two clients, **not** a latency measurement.
+  - **Shaping on a NATed node** (`shape.sh 80 2 random 4 20 8 4242`; one-way UDP n1 → n0, 5000 pkts; same PASS rules as verify.sh):
+
+    | check | configured | measured | verdict |
+    |---|---|---|---|
+    | loss | 2.000% | 1.780%, Wilson 95% [1.449, 2.185]% | PASS |
+    | OWD p50 / p99 | 40 ms | 40.030 / 40.043 ms | PASS |
+    | ping RTT min / avg | 80 ms | 80.03 / 80.043 ms | PASS |
+    | receiver RcvbufErrors | 0 | 0 | PASS |
+
+  - The 4-node config `P2PS_NAT="1:eim 2:edm 3:eim-eif"` (the documented invocation) also gave ALL PASS, run 3 times. In the two runs whose output was kept, loss was 1.820% both times (same seed, same topology). That is consistent with the seed-determinism finding above.
+  - One of the 3 runs started with the previous run's 80 ms / 2% shaping still in place. It still passed, but natverify.sh now clears all access qdiscs before starting, so NAT classification always runs unshaped.
+- **TCP simultaneous open (ad-hoc, informational, for M100).** Both sides bind port 42000 and connect to the other's public address and 42000, retrying for 5 s.
+  - n1 (eim) ↔ n4 (eim): OK.
+  - n1 (eim) ↔ n3 (eim-eif): OK.
+  - n1 (eim) ↔ n2 (edm) and n2 ↔ n5 (edm ↔ edm): FAIL (timeouts). This is expected: EDM's port is random, so the guessed port is wrong.
+  - This is not yet in natverify.sh. M100 should add it with the real reflexive-address exchange.
+- **Not emulated, or limitations:**
+  - Address-dependent mapping (ADM) is rare in practice and no NAT type here produces it. The classifier can report it.
+  - Hairpinning is not tested or configured.
+  - There is one inside host per NAT, so there are no port-collision remaps. A real multi-host EIM NAT can lose port preservation under collisions.
+  - Mapping lifetime follows conntrack defaults (UDP 30 s unreplied / 120 s stream) and the 120 s set timeout. It was not measured.
+  - TCP filtering behaviour was not probed (only TCP mapping).
+  - IPv6 is not NATed.
+  - The punch success criterion here is the probe's, not M10's QUIC/TCP connection-established criterion.
+- **Harness integration is still to do (M75).** In NAT mode a NATed node's own address is 192.168.i.2, not the 10.0.0.(10+i) that `config.rs` assumes. Its dialable address is the reflexive one learned via the rendezvous.

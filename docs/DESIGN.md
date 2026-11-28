@@ -201,12 +201,36 @@ Each line looks like `{"t": <ns CLOCK_MONOTONIC>, "node": "p3", "ev": "<type>", 
 ## 9. Testbed (netlab)
 
 - **Router netns:** `p2ps-rt` has a Linux bridge `br0` (the "internet", 10.0.0.0/16, no NAT).
-- **Peer, source and rendezvous netns:** `p2ps-src`, `p2ps-rdv` and each `p2ps-p<i>` connect to `br0` by a veth pair. Peers are public in the **transport experiments (H1–H3)**. NATs are deliberately absent there, to keep NAT behaviour from confounding the transport comparison.
-- **NAT experiments (H4):** `p2ps-p<i>` sits behind its own `p2ps-n<i>` (192.168.i.0/24 inside). Mappings are created with nftables:
-  - EIM + APDF ("port-restricted cone"): `masquerade persistent` with conntrack's default filtering.
-  - EDM ("symmetric"): `masquerade random,fully-random`.
-  - EIM + EIF ("full cone"): explicit `snat` plus static `dnat` of the mapped port, if achievable. Otherwise it is documented as not emulated.
-  - Each NAT is verified by a probe (`netlab/natprobe`, an RFC 5780-style test with two rendezvous IPs and two ports) before use. Labels are trusted only after a PASS.
+- **Node netns:** each node `p2ps-n<i>` (node 0 = source) connects through its access netns `p2ps-m<i>` to `br0` in the core `p2ps-rt`. Peers are public in the **transport experiments (H1–H3)**. NATs are deliberately absent there, to keep NAT behaviour from confounding the transport comparison.
+- **NAT experiments (H4):** opt-in with `P2PS_NAT="<i>:<type> ..."` (for example `P2PS_NAT="1:eim 2:edm 3:eim-eif" netlab/session.sh 4 …`). If it is unset or empty, the flat topology is unchanged: the netns state was diffed byte-identical against the pre-NAT `up.sh`.
+  - **Topology.** A NATed node i (1 ≤ i ≤ 199, never node 0) gets a gateway netns `p2ps-g<i>` between `p2ps-n<i>` and `p2ps-m<i>`:
+    - `p2ps-n<i>` has v<i> 192.168.i.2/24, with its default route via 192.168.i.1.
+    - It connects to `p2ps-g<i>` on l<i> (192.168.i.1). The gateway's public side w<i> is 10.0.0.(10+i)/16 and connects to a<i> in `p2ps-m<i>`.
+    - The public address, the access bridge and every qdisc are therefore unchanged, and `shape.sh` applies as before.
+    - The gateway forwards (`ip_forward=1`) and adds no delay.
+    - Offloads, including tx-udp-segmentation, are off on l<i> and w<i>, with the same loud check as the other veths.
+  - **NAT types** (nftables table `ip p2ps-nat` in the gateway; the table comment carries the label):
+    - `eim`: EIM + APDF ("port-restricted cone"). `masquerade persistent` (port-preserving; `persistent` is a no-op with one public IP) with conntrack's default filtering.
+    - `edm`: APDM + APDF ("symmetric"). `masquerade random,fully-random`, so each new 5-tuple gets a random port.
+    - `eim-adf`: EIM + ADF ("restricted cone"). The same as `eim`, plus a `dnat` to the node for inbound packets whose (source IP . destination port) is in a dynamic set. Outbound packets fill and refresh the set with (remote IP . source port), with a 120 s timeout. UDP and TCP.
+    - `eim-eif`: EIM + EIF ("full cone"). The same as `eim`, plus a `dnat` for inbound packets to any port in a dynamic set of ports the node has sent from (120 s timeout, refreshed by outbound packets). UDP and TCP.
+      - This is a true mapping-gated full cone, not a DMZ host: inbound traffic to a port that has never been used outbound is dropped (verified).
+  - **Unsolicited inbound is silently dropped** by every gateway: no ICMP unreachable and no RST, per RFC 5382 REQ-4.
+    - This is load-bearing for punching. If an early punch packet were answered locally, its conntrack entry would be confirmed. That entry collides with the node's later outbound mapping to the same peer, which forces a port remap and breaks EIM.
+  - **Reflector.** In NAT mode, node 0 (public) gets a second address 10.0.1.10/16 on v0. `netlab/natprobe.py` runs an RFC 5780-style reflector there, on 10.0.0.10 and 10.0.1.10 × UDP/TCP ports 3478 and 3479.
+  - **Verification.** `netlab/natverify.sh` classifies each NAT and checks it against its label:
+    - UDP mapping (EIM/ADM/APDM) and UDP filtering (EIF/ADF/APDF). Filtering is tested before ip2 and P+1 are contacted.
+    - TCP mapping, from one local port to three destinations.
+    - Reachability.
+    - A UDP hole punch for every NAT pair.
+    - Shaping on a NATed node.
+    - **Labels are trusted only after a PASS.**
+  - **Not emulated:**
+    - Port-overloading pools with several inside hosts (one host per NAT).
+    - Hairpinning.
+    - Mapping timeouts other than the kernel and set defaults.
+    - ADM ("address-dependent mapping"), which is rare.
+    - TCP filtering classes beyond the set rules (not probed).
 - **Link conditions:** applied in a per-node, socket-free access netns `p2ps-m<i>` (an L2 bridge between the node's veth and the core's veth), on both of its egress ports. No qdisc ever sits in a namespace with endpoint sockets (THREATS #4).
   - The egress toward the core is upload and the egress toward the node is download. A peer-to-peer packet therefore crosses 2 netem qdiscs.
   - For a configured path RTT R and path loss p: each qdisc gets one-way delay R/4, and loss `p_link = 1 − sqrt(1 − p)`, so the end-to-end per-direction loss is p.
