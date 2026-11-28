@@ -580,3 +580,36 @@ The user is leaving the machine on overnight. Steps run in order; per-step logs 
 **Not run overnight, and why:**
 - **The full core sweep.** HyStart is still asymmetric (THREATS #28). Disabling it needs real root, which is the user's action, and 33 h on a known-confounded configuration is a poor use of time.
 - **A BBR sweep.** `up.sh` hard-codes cubic, so it needs netlab and harness changes first.
+
+## 2026-11-28: Punch tie-break v2 (architect: approve with changes). Pre-registered H4 v4 plan
+- **What.** The lower id L commits to exactly one connection per attempt with its single HELLO:
+  - its own dial, as soon as it connects; or
+  - the accepted connection, once its own dial has failed; or
+  - the accepted connection at `min(t_acc + G, max(t_acc, deadline − G))` while its dial is still pending, with `ADOPT_GRACE` G = 250 ms.
+  - L never falls back after committing.
+  - H keeps the first connection that carries L's HELLO.
+  - Losers carry no HELLO and are closed after LOSER_GRACE, including dials that complete late (which now move to a spawned task).
+  - New report fields: `decided_ns` and `grace_adopt`. M10 `elapsed_ns` is unchanged.
+- **Fairness-critical companion change.** The TCP `PunchRoles` lookup falls back to the IP when the source port is remapped by EDM and every live entry for that IP has the same role. Without it, TCP deadlocks in TLS (both sides wait) while QUIC works. H4 would then show a TCP/QUIC gap that our code caused, not the transports. Flat H1–H3 runs never register roles, so they are unaffected.
+- **Why G = 250 ms:**
+  - above the 200 ms maximum sweep RTT;
+  - below quinn's initial PTO and Linux's 1 s SYN RTO;
+  - at 0% loss a viable L dial always wins, so the kept connection is the same as under v1.
+- **Rejected alternatives:**
+  - G = 0 (no jitter margin; changes the kept connection on near-ties);
+  - a second HELLO as an acknowledgement (changes the per-connection HELLO count);
+  - an adaptive G from an RTT field in PunchPlan (frozen interface);
+  - only the EDM side dials (needs NAT-type knowledge in the protocol).
+- **No frozen interface changes.**
+- **Pre-registered H4 v4 plan** (written before any v2 data exist):
+  - NAT map `1:eim 2:eim 3:edm 4:edm 5:eim-eif 6:eim-adf 7:edm 8:eim`, `session.sh 9`. natverify must PASS first, with raw JSON kept.
+  - PAIRS = h4-v3 pairs plus `5,7 7,5 6,7 7,6 3,8 8,3`, so each cone–symmetric class runs in both id orders.
+  - RELAY=1, 0% and 5% loss, n = 20 per cell, tcp and quic-multi; quic-single at 0% as a check. Output `results/h4-v4-loss{0,5}`, built from a clean tree.
+  - Old-rule control: the 6 new pairs with the h4-v3 binary, into `results/h4-v3b-loss{0,5}`.
+- **Analysis** (both-sides success throughout):
+  1. v4 vs v1 per (class, id order, transport), two-sided Fisher. **Predicted:** eif/edm and adf/edm with EDM higher go from 0/20 to 20/20, and every other cell is unchanged. Any EIM-family regression is blocking.
+  2. Order independence under v4: EDM-lower vs EDM-higher, two-sided Fisher. It must not be significant.
+  3. H4 proper: one-sided Fisher TCP < QUIC per class, v4 only. Id orders are pooled only if (2) passes.
+  4. Disagreements: expected 0.
+  5. `decided_ns` in grace cells: expected ≈ elapsed + G + 0.5 RTT.
+- **Reporting.** RESULTS states the H4 verdict from v4 only. Earlier "eim-eif/edm and eim-adf/edm punchable" claims become "under v1, only with EDM as the lower id".
