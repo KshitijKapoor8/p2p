@@ -349,3 +349,54 @@
   | QUIC, 5% loss | 122 ms | 734 ms | 2203 ms |
 
 - **H4 reading so far (exploratory):** success rates are identical for TCP and UDP per NAT class at 0% and 5% loss. Loss inflates the time tail of both; TCP's 1 s SYN retransmission timer gives it a fatter p90. "TCP simultaneous-open succeeds less often" is **not supported** on silent-drop emulated NATs within a 5 s deadline. With a shorter deadline (< 1.2 s), TCP would fail more often. Deadline sensitivity can be computed from these same data.
+
+## 2026-11-27 (resumed): Relay fallback (M100) and the NAT matrix with relay
+- **What.** New `p2ps-rendezvous::relay`. The relay runs inside the rendezvous process (public node 0), one session per (pair, attempt), each on its own fresh port. Neither relay terminates QUIC or TLS. No frozen interface changed: `Transport`/`Conn`, `PunchPlan`, the proto wire format and `Event` are unchanged. New signalling messages are `Relay{target_id, attempt}` and `RelayAt{peer_id, relay, token, at_ns, timeout_ms, attempt}`. `TcpTransport` gains an inherent `connect_relay`. `PunchTransport` gains `const RELAY` (Udp/Tcp) and `relay_connect`, so the rendezvous picks the relay type from the type, with no kind match.
+- **UDP relay (QUIC arms), TURN-like, no auth.** quinn owns the peers' data sockets, so there is no registration datagram.
+  - The first datagram from an address pins side 1. The first from a different address pins side 2. After that, only those two are forwarded, verbatim, from the session socket. Datagrams from any third address are dropped.
+  - Side 1's datagrams that arrive before side 2 pins are buffered (≤ 64) and flushed when it pins. The alternative, dropping them, would cost a quinn Initial PTO (about 1 s) whenever one side is early.
+  - Both peers `connect()` to the relay address at `at_ns`. Each dial is an end-to-end QUIC handshake with the other peer, and its first Initial pins that peer's relay-facing address and opens its NAT mapping toward the relay. The relay forwards everything, so each side also gets the other's dial as an inbound connection from the relay address. That gives two connections on one path, exactly the EIM/EIM punch situation.
+  - Those two connections are resolved by the **unchanged punch tie-break** (`punch_relayed` = `punch` with a different dial): keep the lower id's dial, confirm with HELLO each way, and close the loser after `LOSER_GRACE`.
+  - Inbound connections in the relay phase are admitted only from the relay address. This stops a late direct connection from the failed punch being kept.
+  - A session ends after 15 s without datagrams. That is above quinn's 5 s keep-alive and below its 30 s idle timeout.
+- **TCP relay.** The relay accepts on the session port and reads a 16-byte token from each leg (relay framing: counted as `framing_bytes`, never as relayed or app bytes, and not in `ConnStats`). It pairs the first two legs with the right token and splices both directions with its own counted copy loop. `copy_bidirectional` was not used because it loses its counts on an error/RST.
+  - Peers dial from their data port (SO_REUSEPORT), write the token, then run TLS end-to-end. The role rule is the one from TCP punching: lower id = TLS client.
+  - Relay sockets use the same 4 MiB buffers as the data path, and NODELAY.
+- **Trigger.** When a punch fails, **both** sides send `Relay`, not only the initiator. The rendezvous opens one session per (pair, attempt) and ignores the duplicate. Neither side waits on the other's request, and if only one side failed (the documented tie-break edge), the other side ignores the RelayAt as stale. The relay instant uses the punch rule: now + max(3 × RTT, 20 ms). The relay connect timeout is 5 s, the same as the punch.
+- **Reporting.**
+  - The peer attempt JSON keeps `ok` = punch success, so the M10 punch rate and `analysis/punch.py` are unchanged. New fields: `relay_ok`, `relay_elapsed_ns` (punch give-up instant `at_ns + timeout` → first usable relayed connection), `relay_connect_ns` (relay `at_ns` → usable), `relay`, `relay_kept`, `relay_error`. `method` is now punched | relay-needed | relayed | relay-failed.
+  - Peers now emit `conn_up{method: punched|relayed}`, plus a `bytes` event with `relayed` for relayed links in the punch harness.
+  - The rendezvous prints one `{"rdv":"relayed", ...}` line per session: bytes and datagrams per side, dropped, framing, duration and end reason. Its counts are UDP payloads (whole QUIC packets, without IP/UDP headers) or TCP stream bytes (TLS records). The harness rendezvous now handles SIGTERM: it stops open sessions so their lines are flushed.
+- **Honest limit on "end-to-end".** The relay code never holds session keys and never terminates TLS. The loopback tests tap every relayed byte and find no trace of a known plaintext pattern in the chunk payloads, for either transport. But in this research build every node, the rendezvous included, loads the same self-signed cert and key, so a malicious rendezvous *could* MITM. This is a property of the shared test PKI, not of the relay, and it does not matter for the measurements.
+- **Loopback tests** (`crates/p2ps-rendezvous/tests/relay.rs`, plus unit tests):
+  - The punch is forced to fail toward an unreachable address while the relay is reachable, for quic-multi and tcp.
+  - Control messages and 64 KB chunks cross both ways.
+  - Relayed bytes ≥ app bytes, and the tap sees exactly the relayed bytes.
+  - Tie-break views: QUIC is dialed/accepted, TCP is dialed/dialed.
+  - One session despite two requests.
+  - `peer_attempt` with `punch_timeout_ms = 0` falls back end to end.
+  - The relay and punch tests passed 15 of 15 repeats.
+- **NAT matrix with relay** (`RELAY=1 P2PS_NAT="1:eim 2:eim 3:edm 4:edm 5:eim-eif 6:eim-adf" netlab/session.sh 7 netlab/punch-matrix.sh <worktree bin> results/h4-relay-test 5 tcp quic-multi`; 80 ms RTT, 0% loss, 5 attempts per cell, a smoke test, not H4 data; raw output in this worktree's `results/h4-relay-test/`):
+
+  | pair (init/target) | tcp punched | tcp relayed | quic punched | quic relayed |
+  |---|---|---|---|---|
+  | eim / eim | 5/5 | – | 5/5 | – |
+  | eim / eim-eif | 5/5 | – | 5/5 | – |
+  | eim / eim-adf | 5/5 | – | 5/5 | – |
+  | eim / edm | 0/5 | **5/5** | 0/5 | **5/5** |
+  | edm / edm | 0/5 | **5/5** | 0/5 | **5/5** |
+  | eim-eif / edm | 5/5 | – | 5/5 | – |
+  | eim-adf / edm | 5/5 | – | 5/5 | – |
+
+  - Both sides agreed in every attempt (70 of 70 per transport). No relay datagram was dropped.
+  - EIM sides reached the relay from their reflexive port. EDM sides used a fresh port, as expected. Pinning by first datagram handled both.
+  - **Times, max over both sides, median.** Relay connect: QUIC **162 ms** (one relayed RTT, 2 × 80 ms). TCP **322 ms** (TCP connect to the relay, 80 ms, then a TLS 1.3 handshake across the 160 ms relayed path; the TLS server side finishes half a relayed RTT after the client, which sees 242 ms).
+  - Punch give-up → usable relayed connection: QUIC **546 ms**, TCP **604 ms**. That breaks down as about 100 ms DEADLINE_GRACE (QUIC only; the TCP dial returns its own timeout), about 40 ms one-way to the rendezvous, a 240 ms lead (3 × RTT), and the connect.
+- **Surprising, and worth keeping in mind for M10's "relayed bytes / total".** With no application data, a QUIC relay session carried about **10 KB in about 27 datagrams**, against about **1.0 KB** for TCP (plus 32 B of tokens).
+  - The cause is the duplicate connection. Both QUIC dials do a full handshake through the relay (Initials padded to the 1472 B MTU) before the tie-break closes one.
+  - This is a fixed per-session cost, negligible against 1.2 Mbps of stream data. But it means relayed-byte overhead differs per transport by construction, and has to be reported as such, not tuned away.
+  - The alternative of letting only the lower id dial was rejected: the higher id's NAT (APDF) would then drop the relayed Initial, because that side has no mapping toward the relay port until it sends something.
+- **Not done.**
+  - The relay is wired only into the punch harness, not into `run` / peer overlays. The relayed share of stream bytes in real runs (M10) needs that integration.
+  - Not yet run at 20 attempts per cell or under loss.
+  - There is no relay rate limiting: the relay node's access link (node 0, tbf) is the only cap, and it is shared by every relayed session.
