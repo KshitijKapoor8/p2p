@@ -1,0 +1,11 @@
+[package]
+name = "p2ps-rendezvous"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+p2ps-proto.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true

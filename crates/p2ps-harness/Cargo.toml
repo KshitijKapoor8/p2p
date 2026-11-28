@@ -1,0 +1,28 @@
+[package]
+name = "p2ps-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+p2ps-proto.workspace = true
+p2ps-transport.workspace = true
+p2ps-source.workspace = true
+p2ps-rendezvous.workspace = true
+p2ps-peer.workspace = true
+p2ps-sched.workspace = true
+p2ps-metrics.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+clap.workspace = true
+sha2.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+libc.workspace = true
+
+[[bin]]
+name = "p2ps-harness"
+path = "src/main.rs"

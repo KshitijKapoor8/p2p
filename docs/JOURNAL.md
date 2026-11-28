@@ -20,3 +20,12 @@
 - **NATs absent from the H1–H3 transport experiments.** Peers are public there, to remove the NAT confound. NATs are used only for the H4 matrix and the M75 punch demonstration.
 - **Primary-metric choice.** M1 uses a fixed-lag deadline `pub(s)+Δ+slack` rather than the stall-adjusted playout schedule. With a fixed lag, the deadline cannot shift with each arm's stall history. Stall-based measures are reported separately (M4, M5).
 - **Environment note.** In the agent shell, `ls` (aliased to eza) hangs; use `command ls`. `uv` is not installed yet.
+
+## 2026-11-27: Interface freeze
+- **Blocker found: netlab cannot run until a reboot.** The running kernel is 6.18.54, but `/lib/modules/6.18.54-1-lts` was removed by a package upgrade (6.18.65 is installed). As a result `veth`, `sch_netem`, `sch_tbf` and `nft_masq` cannot be loaded, even as root.
+  - Rootless netns via `unshare --user --map-root-user --net --mount` (tmpfs on /run for `ip netns`) worked up to `ip link add type veth`.
+  - So **after a reboot, netlab can run without sudo**, provided the modules are loaded. In a user namespace they won't autoload, so the PI may need a one-time `modprobe veth sch_netem sch_tbf nft_masq nft_chain_nat`, or a modules-load.d entry.
+  - Until then, the smoke test runs on loopback with no emulation. That is valid only as the 0-loss sanity check, not as an experiment.
+- **Neighbor graph computed by the harness, not the online rendezvous**, for the transport experiments. *Why:* this guarantees an identical graph per seed across arms and removes a moving part from H1–H3. *Alternative:* rendezvous-assigned neighbors, which are order-dependent at join time. The online rendezvous remains in scope for the H4 punching experiments.
+- **`TransportKind` contents.** QuicMulti, QuicMultiRr, QuicSingle, QuicSingleData and Tcp. TCP-N is not in the enum yet; it is a secondary arm, added when needed through the architect agent.
+- **`Conn` API.** `send_chunk(c, prio)` resolves on handoff to the transport, not on ACK. `sent_ns` is stamped by the application at enqueue time, so sender-side queueing (including HoL in the TCP send buffer) is counted in M7 and in the chunk's `rx − sent`.

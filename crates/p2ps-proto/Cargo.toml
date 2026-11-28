@@ -1,0 +1,9 @@
+[package]
+name = "p2ps-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+tokio.workspace = true
