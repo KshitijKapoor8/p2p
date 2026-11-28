@@ -90,8 +90,13 @@ impl RunConfig {
 
     pub fn cell_id(&self) -> String {
         format!(
-            "{}_loss{}_rtt{}_{}_s{}",
-            self.transport, self.net.loss_pct, self.net.rtt_ms, self.net.burst, self.seed
+            "{}_br{}k_loss{}_rtt{}_{}_s{}",
+            self.transport,
+            self.bitrate_bps / 1000,
+            self.net.loss_pct,
+            self.net.rtt_ms,
+            self.net.burst,
+            self.seed
         )
     }
 
@@ -272,6 +277,9 @@ pub struct SweepConfig {
     pub rtt_ms: Vec<u64>,
     pub burst: Vec<String>,
     pub seeds: Vec<u64>,
+    /// Optional bitrate axis (bits/s); defaults to the base config's bitrate.
+    #[serde(default)]
+    pub bitrate_bps: Vec<u64>,
 }
 
 /// Seeds outermost, transports innermost (rotated per seed): the arms of a pair run back-to-back.
@@ -282,29 +290,41 @@ pub fn sweep(
 ) -> Result<()> {
     let sc: SweepConfig = toml::from_str(&std::fs::read_to_string(path)?)?;
     let base = RunConfig::load(&sc.base)?;
-    let total =
-        sc.seeds.len() * sc.loss_pct.len() * sc.rtt_ms.len() * sc.burst.len() * sc.transports.len();
+    let bitrates = if sc.bitrate_bps.is_empty() {
+        vec![base.bitrate_bps]
+    } else {
+        sc.bitrate_bps.clone()
+    };
+    let total = sc.seeds.len()
+        * bitrates.len()
+        * sc.loss_pct.len()
+        * sc.rtt_ms.len()
+        * sc.burst.len()
+        * sc.transports.len();
     let mut i = 0;
     for (si, &seed) in sc.seeds.iter().enumerate() {
-        for &loss in &sc.loss_pct {
-            for &rtt in &sc.rtt_ms {
-                for burst in &sc.burst {
-                    // Rotate arm order per seed so no arm always runs first (review N7).
-                    let k = sc.transports.len();
-                    let order: Vec<&String> =
-                        (0..k).map(|j| &sc.transports[(j + si) % k]).collect();
-                    for t in order {
-                        i += 1;
-                        let mut rc = base.clone();
-                        rc.name = sc.name.clone();
-                        rc.transport = t.clone();
-                        rc.seed = seed;
-                        rc.net.loss_pct = loss;
-                        rc.net.rtt_ms = rtt;
-                        rc.net.burst = burst.clone();
-                        eprintln!("[{i}/{total}] {}", rc.cell_id());
-                        if let Err(e) = run(&rc, &sc.base, out) {
-                            eprintln!("run {} failed: {e:#}", rc.cell_id());
+        for &br in &bitrates {
+            for &loss in &sc.loss_pct {
+                for &rtt in &sc.rtt_ms {
+                    for burst in &sc.burst {
+                        // Rotate arm order per seed so no arm always runs first (review N7).
+                        let k = sc.transports.len();
+                        let order: Vec<&String> =
+                            (0..k).map(|j| &sc.transports[(j + si) % k]).collect();
+                        for t in order {
+                            i += 1;
+                            let mut rc = base.clone();
+                            rc.name = sc.name.clone();
+                            rc.transport = t.clone();
+                            rc.seed = seed;
+                            rc.net.loss_pct = loss;
+                            rc.net.rtt_ms = rtt;
+                            rc.net.burst = burst.clone();
+                            rc.bitrate_bps = br;
+                            eprintln!("[{i}/{total}] {}", rc.cell_id());
+                            if let Err(e) = run(&rc, &sc.base, out) {
+                                eprintln!("run {} failed: {e:#}", rc.cell_id());
+                            }
                         }
                     }
                 }

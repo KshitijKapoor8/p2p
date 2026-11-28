@@ -40,6 +40,7 @@ class RunMetrics:
     loss: float
     rtt: int
     burst: str
+    bitrate: int
     invalid: list[str]
     cpu_peak: float
     peers: list[PeerMetrics] = field(default_factory=list)
@@ -68,7 +69,7 @@ class RunMetrics:
 
     @property
     def cell(self) -> tuple:
-        return (self.loss, self.rtt, self.burst)
+        return (self.bitrate // 1000, self.loss, self.rtt, self.burst)
 
 
 def load_events(p: Path) -> list[dict]:
@@ -180,6 +181,7 @@ def load_run(d: Path, slack_s: float = 0.0) -> RunMetrics:
         loss=cfg["net"]["loss_pct"],
         rtt=cfg["net"]["rtt_ms"],
         burst=cfg["net"]["burst"],
+        bitrate=cfg["bitrate_bps"],
         invalid=list(m["invalid_reasons"]),
         cpu_peak=m["cpu"]["peak"],
     )

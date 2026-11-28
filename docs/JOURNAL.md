@@ -176,3 +176,10 @@
   - The RR result (42%) shows that equal-priority stream interleaving is harmful: every in-flight chunk is late.
 - **Also changed:** tbf now uses an explicit byte limit of 100 ms at line rate. Previously `latency 100ms` allowed up to about 165 ms, as the calibration found.
 - **Decision needed from the PI** before the mini-sweep: how to handle the throughput regime (normalised load ρ = bitrate / per-connection capacity).
+
+## 2026-11-27: Decision on the load regime for the mini-sweep
+- **Decision:** add a **bitrate axis {1.2, 0.6} Mbps** to the mini-sweep, plus **per-cell stack calibration**: single-connection bulk goodput of TCP vs QUIC-single at each loss × seed, 30 s, no rate cap (`netlab/calib-sweep.sh` → `results/mini-calib/calib.jsonl`).
+- **How results will be read:** against normalised load ρ = bitrate / per-connection capacity of each stack. The HoL claim (H1/H3) rests on the within-stack contrasts (multi − single, rr − single). TCP − QUIC-single is reported as a stack/capacity effect.
+- *Alternatives considered:* lowering the bitrate only (5% loss would still cross the cliff); keeping 1.2 Mbps (TCP vs QUIC would be dominated by the CC cliff).
+- **Cost:** 4 arms × 2 bitrates × 3 losses × 5 seeds = 120 runs × ~131 s ≈ 4.4 h, plus about 15 min of calibration.
+- The PI asked to keep going without stopping for a choice; this was the recommended option.

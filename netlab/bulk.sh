@@ -14,5 +14,8 @@ for t in "$@"; do
   ip netns exec p2ps-n1 $bin bulk --role client --transport "$t" --addr 10.0.0.11:0 --remote 10.0.0.12:5000 --tls-dir "$tls" --secs "$secs" || true
   wait $sp || true
   python3 -c "import json,sys; d=json.load(open('$tls/$t.json')); print(f'$t rtt=$rtt loss=$loss% up=$up: goodput {d[\"goodput_mbps\"]:.2f} Mbps over {d[\"secs\"]:.1f}s')"
+  if [[ -n ${BULK_OUT:-} ]]; then
+    python3 -c "import json; d=json.load(open('$tls/$t.json')); d.update(transport='$t', rtt_ms=$rtt, loss_pct=$loss, burst='$burst', up_mbps=$up, down_mbps=$down, seed=$seed); print(json.dumps(d))" >> "$BULK_OUT"
+  fi
 done
 rm -rf "$tls"

@@ -43,7 +43,7 @@ def main() -> None:
     for r in runs:
         rows.append({
             "dir": str(r.dir.relative_to(root)), "transport": r.transport, "seed": r.seed,
-            "loss": r.loss, "rtt": r.rtt, "burst": r.burst,
+            "kbps": r.bitrate // 1000, "loss": r.loss, "rtt": r.rtt, "burst": r.burst,
             "on_time": r.on_time, "e2e_p50": r.pct("e2e_s", 50), "e2e_p95": r.pct("e2e_s", 95),
             "e2e_p99": r.pct("e2e_s", 99), "startup_s": r.startup, "stall_ratio": r.stall_ratio,
             "ctrl_lat_p95_ms": 1000 * r.pct("ctrl_lat_s", 95),
@@ -73,7 +73,7 @@ def main() -> None:
             d = [x[t].on_time - x["tcp"].on_time for (cc, _), x in by.items()
                  if cc == c and t in x and "tcp" in x]
             dm, dlo, dhi = bootstrap_ci(d) if t != "tcp" else (np.nan,) * 3
-            summary.append({"loss": c[0], "rtt": c[1], "burst": c[2], "arm": t, "n": len(v),
+            summary.append({"kbps": c[0], "loss": c[1], "rtt": c[2], "burst": c[3], "arm": t, "n": len(v),
                             "on_time": m, "lo": lo, "hi": hi, "diff_vs_tcp": dm,
                             "diff_lo": dlo, "diff_hi": dhi})
             ds = f"{dm:+.4f} [{dlo:+.4f}, {dhi:+.4f}]" if t != "tcp" else "-"
@@ -95,7 +95,7 @@ def main() -> None:
             if not d:
                 continue
             ps = paired_stats(d)
-            crow.append({"loss": c[0], "rtt": c[1], "burst": c[2], "contrast": f"{a1} - {a2}", **ps})
+            crow.append({"kbps": c[0], "loss": c[1], "rtt": c[2], "burst": c[3], "contrast": f"{a1} - {a2}", **ps})
             print(f"{str(c):<26}{a1 + ' - ' + a2:<30}{ps['n']:>3}  {ps['mean']:+.4f} "
                   f"[{ps['boot_lo']:+.4f},{ps['boot_hi']:+.4f}] [{ps['t_lo']:+.4f},{ps['t_hi']:+.4f}] "
                   f"{ps['wilcoxon_p']:.3g}")
@@ -106,17 +106,17 @@ def main() -> None:
             w.writerows(crow)
 
     # Fig 1: on-time ratio vs loss, one line per arm, per (rtt, burst) panel.
-    panels = sorted({(c[1], c[2]) for c in cells})
+    panels = sorted({(c[0], c[2], c[3]) for c in cells})
     fig, axes = plt.subplots(1, len(panels), figsize=(4.5 * len(panels), 3.6), squeeze=False)
-    for ax, (rtt, burst) in zip(axes[0], panels):
+    for ax, (kbps, rtt, burst) in zip(axes[0], panels):
         for t in arms:
             pts = sorted((s["loss"], s["on_time"], s["lo"], s["hi"]) for s in summary
-                         if s["arm"] == t and s["rtt"] == rtt and s["burst"] == burst)
+                         if s["arm"] == t and s["kbps"] == kbps and s["rtt"] == rtt and s["burst"] == burst)
             if not pts:
                 continue
             x, y, lo, hi = map(np.array, zip(*pts))
             ax.errorbar(x, y, yerr=[y - lo, hi - y], marker="o", capsize=3, label=t)
-        ax.set_title(f"RTT {rtt} ms, {burst} loss")
+        ax.set_title(f"{kbps} kbps, RTT {rtt} ms, {burst} loss")
         ax.set_xlabel("path loss (%)")
         ax.set_ylabel(f"on-time ratio (slack {a.slack:g} s)")
         ax.set_ylim(-0.02, 1.02)

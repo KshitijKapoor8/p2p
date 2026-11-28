@@ -1,7 +1,10 @@
-# Mini-sweep (exploratory; cannot test H2, see JOURNAL): 4 arms x loss {0,2,5}% x RTT 80 ms x random x 5 seeds, 120 s streams.
+# Mini-sweep (exploratory; cannot test H2, see JOURNAL): 4 arms x bitrate {1.2, 0.6} Mbps x loss {0,2,5}%
+# x RTT 80 ms x random x 5 seeds, 120 s streams. Bitrate axis added 2026-11-27 to separate the
+# per-connection throughput cliff (normalised load) from HoL (JOURNAL).
 base = "configs/base-netlab.toml"
 name = "mini"
 transports = ["quic-multi", "quic-multi-rr", "quic-single", "tcp"]
+bitrate_bps = [1200000, 600000]
 loss_pct = [0.0, 2.0, 5.0]
 rtt_ms = [80]
 burst = ["random"]
