@@ -42,6 +42,20 @@ pub enum Signal {
         method: String,
         elapsed_ns: u64,
     },
+    /// peer -> rdv: the punch to `target_id` failed; please relay (M100). Either side may send
+    /// it; the rendezvous sets up one session per (pair, attempt) and ignores duplicates.
+    Relay { target_id: u32, attempt: u32 },
+    /// rdv -> both peers: connect to the relay session at `relay` at `at_ns` (the punch
+    /// tie-break and TLS role rule apply unchanged). `token` (hex) is the session token; only the
+    /// TCP relay uses it.
+    RelayAt {
+        peer_id: u32,
+        relay: SocketAddr,
+        token: String,
+        at_ns: u64,
+        timeout_ms: u64,
+        attempt: u32,
+    },
     /// rdv -> peer: a request could not be served (e.g. target never registered).
     Error { msg: String },
 }
@@ -107,6 +121,18 @@ mod tests {
                 method: "punched".into(),
                 elapsed_ns: 9,
             },
+            Signal::Relay {
+                target_id: 2,
+                attempt: 2,
+            },
+            Signal::RelayAt {
+                peer_id: 2,
+                relay: addr,
+                token: "00".repeat(16),
+                at_ns: 5,
+                timeout_ms: 5000,
+                attempt: 2,
+            },
             Signal::Error { msg: "x".into() },
         ]
     }
@@ -130,6 +156,9 @@ mod tests {
         let v = serde_json::to_value(&all()[3]).unwrap();
         assert_eq!(v["type"], "punch_at");
         assert_eq!(v["addr"], "10.0.0.3:4433");
+        let v = serde_json::to_value(&all()[6]).unwrap();
+        assert_eq!(v["type"], "relay_at");
+        assert_eq!(v["relay"], "10.0.0.3:4433");
     }
 
     #[tokio::test]

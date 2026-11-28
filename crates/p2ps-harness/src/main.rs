@@ -108,6 +108,9 @@ enum Cmd {
         /// peer: JSONL event log path.
         #[arg(long)]
         log: Option<PathBuf>,
+        /// peer: fall back to the rendezvous's relay after a failed punch (M100).
+        #[arg(long)]
+        relay: bool,
     },
 }
 
@@ -190,6 +193,7 @@ fn main() -> Result<()> {
             nat_pair,
             wait_s,
             log,
+            relay,
         } => {
             if role == "gen-tls" {
                 std::fs::create_dir_all(&tls_dir)?;
@@ -211,6 +215,7 @@ fn main() -> Result<()> {
                     "rendezvous" => {
                         let rc = p2ps_rendezvous::server::RdvConfig {
                             punch_timeout_ms: timeout_ms,
+                            relay_timeout_ms: timeout_ms,
                             ..Default::default()
                         };
                         if tcp {
@@ -232,6 +237,7 @@ fn main() -> Result<()> {
                             nat_pair,
                             wait: std::time::Duration::from_secs(wait_s),
                             log: log.as_deref(),
+                            relay,
                         };
                         if tcp {
                             punch::peer::<TcpTransport>(a, cfg, &tls_dir).await

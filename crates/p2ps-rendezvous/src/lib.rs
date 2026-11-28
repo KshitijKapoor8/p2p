@@ -3,10 +3,11 @@
 //! - [`build_graph`]: seeded overlay graph, computed offline by the harness (transport experiments).
 //! - [`server`] / [`client`] / [`punch`]: online rendezvous for the NAT experiments (H4, M10):
 //!   JSON-lines signalling ([`signal`]), reflexive-address discovery over the data transport, and
-//!   coordinated punching generic over `Transport`. Relay fallback is M100.
+//!   coordinated punching generic over `Transport`, and relay fallback ([`relay`], M100).
 
 pub mod client;
 pub mod punch;
+pub mod relay;
 pub mod server;
 pub mod signal;
 

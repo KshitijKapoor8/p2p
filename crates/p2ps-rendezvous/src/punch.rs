@@ -11,6 +11,7 @@
 //! connection", and every HELLO on the kept connection is consumed here, so the application sees
 //! a clean connection. TLS roles on TCP: lower peer id = TLS client ([`PunchTransport`]).
 
+use crate::relay::{RelayProto, Token};
 use p2ps_metrics::now_ns;
 use p2ps_proto::{Msg, Role};
 use p2ps_transport::quic::QuicTransport;
@@ -25,20 +26,37 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-/// The punch dial. `tls_client` is the TLS role rule (lower peer id = TLS client) for transports
-/// where a punched connection has no well-defined initiator (TCP simultaneous open).
+/// The punch dial and the relay dial. `tls_client` is the TLS role rule (lower peer id = TLS
+/// client) for transports where a punched or relayed connection has no well-defined initiator
+/// (TCP simultaneous open; TCP relay, where both sides dial the relay).
 pub trait PunchTransport: Transport {
+    /// Which relay the rendezvous runs for this transport ([`crate::relay`]).
+    const RELAY: RelayProto;
+
     fn punch_connect(
         &self,
         remote: SocketAddr,
         plan: PunchPlan,
         tls_client: bool,
     ) -> impl Future<Output = io::Result<Self::Conn>> + Send;
+
+    /// Connect to the peer through the relay session at `relay` (M100 fallback), at `plan.at_ns`.
+    fn relay_connect(
+        &self,
+        relay: SocketAddr,
+        token: Token,
+        plan: PunchPlan,
+        tls_client: bool,
+    ) -> impl Future<Output = io::Result<Self::Conn>> + Send;
 }
 
 /// QUIC: every dial is a separate connection with its own client/server roles, so the rule is
-/// not needed; plain `connect` with the plan.
+/// not needed; plain `connect` with the plan. Through the UDP relay, the dial to the relay
+/// address IS the end-to-end QUIC handshake with the peer (the relay forwards datagrams
+/// verbatim), and its first packets pin our relay-facing address; no token is sent.
 impl PunchTransport for QuicTransport {
+    const RELAY: RelayProto = RelayProto::Udp;
+
     async fn punch_connect(
         &self,
         remote: SocketAddr,
@@ -47,10 +65,23 @@ impl PunchTransport for QuicTransport {
     ) -> io::Result<Self::Conn> {
         self.connect(remote, Some(plan)).await
     }
+
+    async fn relay_connect(
+        &self,
+        relay: SocketAddr,
+        _token: Token,
+        plan: PunchPlan,
+        _tls_client: bool,
+    ) -> io::Result<Self::Conn> {
+        self.connect(relay, Some(plan)).await
+    }
 }
 
-/// TCP: simultaneous open with the TLS role fixed by peer id.
+/// TCP: simultaneous open with the TLS role fixed by peer id; through the relay, a plain dial
+/// plus the session token, then TLS end-to-end with the same role rule.
 impl PunchTransport for TcpTransport {
+    const RELAY: RelayProto = RelayProto::Tcp;
+
     async fn punch_connect(
         &self,
         remote: SocketAddr,
@@ -58,6 +89,16 @@ impl PunchTransport for TcpTransport {
         tls_client: bool,
     ) -> io::Result<Self::Conn> {
         self.connect_punch(remote, plan, tls_client).await
+    }
+
+    async fn relay_connect(
+        &self,
+        relay: SocketAddr,
+        token: Token,
+        plan: PunchPlan,
+        tls_client: bool,
+    ) -> io::Result<Self::Conn> {
+        self.connect_relay(relay, &token, plan, tls_client).await
     }
 }
 
@@ -138,12 +179,55 @@ pub fn keep_dialed(me: u32, remote: u32) -> bool {
     me < remote
 }
 
-/// Event/report label for an outcome. Relay is M100, so a failure only says it is needed.
+/// Event/report label for a punch outcome; a failure says a relay is needed.
 pub fn method_for(ok: bool) -> &'static str {
     if ok {
         "punched"
     } else {
         "relay-needed"
+    }
+}
+
+/// Label for the relay-fallback outcome.
+pub fn relay_method_for(ok: bool) -> &'static str {
+    if ok {
+        "relayed"
+    } else {
+        "relay-failed"
+    }
+}
+
+/// Overall attempt label: the punch result, or the relay result if a relay was tried.
+pub fn overall_method(punched: bool, relay_ok: Option<bool>) -> &'static str {
+    match (punched, relay_ok) {
+        (true, _) => method_for(true),
+        (false, None) => method_for(false),
+        (false, Some(ok)) => relay_method_for(ok),
+    }
+}
+
+/// Where a [`punch`]-style attempt dials.
+#[derive(Clone, Copy, Debug)]
+enum Via {
+    /// The peer's reflexive address (hole punch). Inbound from any address is considered
+    /// (an EDM peer arrives from a fresh port).
+    Direct(SocketAddr),
+    /// A relay session. Only inbound connections arriving from the relay address are
+    /// considered, so a late direct connection from the failed punch is never kept.
+    Relay(SocketAddr, Token),
+}
+
+impl Via {
+    fn addr(self) -> SocketAddr {
+        match self {
+            Via::Direct(a) | Via::Relay(a, _) => a,
+        }
+    }
+    fn admits(self, from: SocketAddr) -> bool {
+        match self {
+            Via::Direct(_) => true,
+            Via::Relay(a, _) => from == a,
+        }
     }
 }
 
@@ -215,6 +299,42 @@ pub async fn punch<T: PunchTransport>(
     plan: PunchPlan,
     inbound: &mut mpsc::Receiver<Inbound<T::Conn>>,
 ) -> PunchOutcome<T::Conn> {
+    punch_via(t, me, remote_id, Via::Direct(remote), plan, inbound).await
+}
+
+/// Connect to `remote_id` through the relay session at `relay` (M100 fallback), with exactly
+/// the [`punch`] rules (tie-break, HELLO confirmation, LOSER_GRACE, TLS role = lower id client).
+///
+/// QUIC over the UDP relay: both peers dial the relay address at `plan.at_ns`. Each dial is an
+/// end-to-end handshake with the other peer, and the first packets of each also pin that peer's
+/// relay-facing address (and open its NAT mapping towards the relay). The relay forwards every
+/// datagram, so each side also receives the other's dial as an inbound connection from the relay
+/// address: two connections over one path, as with an EIM/EIM punch, resolved by the same
+/// tie-break (the lower id's dial is kept, the other closed after [`LOSER_GRACE`]).
+/// TCP over the splice relay: both dial the relay, which joins the two legs into one byte
+/// stream; each side sees exactly one "dialed" connection, TLS client = lower id.
+/// Inbound connections not from `relay` are closed. `elapsed_ns` counts from `plan.at_ns`.
+pub async fn punch_relayed<T: PunchTransport>(
+    t: &T,
+    me: u32,
+    remote_id: u32,
+    relay: SocketAddr,
+    token: Token,
+    plan: PunchPlan,
+    inbound: &mut mpsc::Receiver<Inbound<T::Conn>>,
+) -> PunchOutcome<T::Conn> {
+    punch_via(t, me, remote_id, Via::Relay(relay, token), plan, inbound).await
+}
+
+async fn punch_via<T: PunchTransport>(
+    t: &T,
+    me: u32,
+    remote_id: u32,
+    via: Via,
+    plan: PunchPlan,
+    inbound: &mut mpsc::Receiver<Inbound<T::Conn>>,
+) -> PunchOutcome<T::Conn> {
+    let remote = via.addr();
     let deadline_ns = plan.at_ns + plan.timeout_ms * 1_000_000;
     let deadline =
         tokio::time::Instant::now() + Duration::from_nanos(deadline_ns.saturating_sub(now_ns()));
@@ -225,7 +345,11 @@ pub async fn punch<T: PunchTransport>(
     // closed after LOSER_GRACE instead of being dropped with this future.
     let dialed_slot: std::sync::Mutex<Option<Arc<T::Conn>>> = std::sync::Mutex::new(None);
     let dial = async {
-        let c = Arc::new(t.punch_connect(remote, plan, lower).await?);
+        let c = match via {
+            Via::Direct(a) => t.punch_connect(a, plan, lower).await?,
+            Via::Relay(a, tok) => t.relay_connect(a, tok, plan, lower).await?,
+        };
+        let c = Arc::new(c);
         mark(&first_ns);
         dial_up.store(true, Relaxed);
         *dialed_slot.lock().unwrap() = Some(c.clone());
@@ -266,7 +390,7 @@ pub async fn punch<T: PunchTransport>(
                 }
             }
             Some(i) = inbound.recv() => {
-                if i.peer_id != remote_id || accepted.is_some() {
+                if i.peer_id != remote_id || accepted.is_some() || !via.admits(i.addr) {
                     i.conn.close();
                     continue;
                 }
@@ -348,9 +472,26 @@ mod tests {
     }
 
     #[test]
+    fn via_filters_inbound_only_for_relay() {
+        let r: SocketAddr = "10.0.0.10:9000".parse().unwrap();
+        let other: SocketAddr = "10.0.0.11:5000".parse().unwrap();
+        assert!(Via::Direct(r).admits(other));
+        assert!(Via::Relay(r, [0; 16]).admits(r));
+        assert!(!Via::Relay(r, [0; 16]).admits(other));
+        assert_eq!(Via::Relay(r, [0; 16]).addr(), r);
+    }
+
+    #[test]
     fn labels() {
         assert_eq!(method_for(true), "punched");
         assert_eq!(method_for(false), "relay-needed");
+        assert_eq!(relay_method_for(true), "relayed");
+        assert_eq!(relay_method_for(false), "relay-failed");
+        assert_eq!(overall_method(true, None), "punched");
+        assert_eq!(overall_method(true, Some(false)), "punched");
+        assert_eq!(overall_method(false, None), "relay-needed");
+        assert_eq!(overall_method(false, Some(true)), "relayed");
+        assert_eq!(overall_method(false, Some(false)), "relay-failed");
         assert_eq!(Kept::Dialed.name(), "dialed");
         assert_eq!(Kept::Accepted.name(), "accepted");
         assert_eq!(

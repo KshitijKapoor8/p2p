@@ -28,7 +28,7 @@ fn cfg(kind: TransportKind) -> TransportConfig {
     }
 }
 
-async fn start_rdv<T: Transport>(
+async fn start_rdv<T: PunchTransport>(
     kind: TransportKind,
     tls: &TlsMaterial,
     rc: RdvConfig,
@@ -59,7 +59,7 @@ impl Buf {
     }
 }
 
-async fn reflexive_is_local<T: Transport>(kind: TransportKind) {
+async fn reflexive_is_local<T: PunchTransport>(kind: TransportKind) {
     let tls = TlsMaterial::generate().unwrap();
     let rdv = start_rdv::<T>(kind, &tls, RdvConfig::default()).await;
     let mut sig = Signaller::connect(rdv.json_addr).await.unwrap();
@@ -127,6 +127,7 @@ async fn punch_flow<T: PunchTransport>(kind: TransportKind, quic_kept: bool) {
         rdv_data: rdv.data_addr,
         nat_pair: "none".into(),
         wait: WAIT,
+        relay: false,
     };
     let (sa, sb) = (spec(1, Some(2)), spec(2, None));
     let (la, lb) = (Buf::default(), Buf::default());
@@ -171,11 +172,14 @@ async fn punch_flow<T: PunchTransport>(kind: TransportKind, quic_kept: bool) {
 
     for (l, remote) in [(&la, 2), (&lb, 1)] {
         let ev = l.lines();
-        assert_eq!(ev.len(), 1);
+        assert_eq!(ev.len(), 2, "punch + conn_up");
         assert_eq!(ev[0]["ev"], "punch");
         assert_eq!(ev[0]["result"], "ok");
         assert_eq!(ev[0]["remote"], remote);
         assert_eq!(ev[0]["transport"], kind.name());
+        assert_eq!(ev[1]["ev"], "conn_up");
+        assert_eq!(ev[1]["method"], "punched");
+        assert_eq!(ev[1]["remote"], remote);
     }
 
     let mut reports = vec![];
@@ -234,6 +238,7 @@ async fn repeated_attempts_fresh_ports() {
             rdv_data: rdv.data_addr,
             nat_pair: "none".into(),
             wait: WAIT,
+            relay: false,
         };
         let (sa, sb) = (spec(1, Some(2)), spec(2, None));
         let (ra, rb) = tokio::time::timeout(LIMIT, async {

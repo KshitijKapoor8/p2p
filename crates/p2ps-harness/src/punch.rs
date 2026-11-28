@@ -1,18 +1,33 @@
 //! Standalone punch experiment (M10, H4): one rendezvous and two peers, each in its own netns.
-//! The rendezvous prints one JSON line per report; each peer prints one JSON line per attempt and
-//! emits `Event::Punch` to its JSONL log.
+//! The rendezvous prints one JSON line per report (incl. one `relayed` line per relay session with
+//! its byte accounting); each peer prints one JSON line per attempt and emits `Event::Punch`,
+//! `Event::ConnUp` and, for a relayed connection, `Event::Bytes` to its JSONL log. `--relay` on
+//! the peers enables relay fallback after a failed punch (M100).
 
 use anyhow::{Context, Result};
 use p2ps_metrics::{Event, EventLog};
 use p2ps_rendezvous::client::{peer_attempt, AttemptSpec, Signaller};
 use p2ps_rendezvous::punch::PunchTransport;
 use p2ps_rendezvous::server::{RdvConfig, Rendezvous};
-use p2ps_transport::{TlsMaterial, Transport, TransportConfig};
+use p2ps_transport::{Conn, TlsMaterial, TransportConfig};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-pub async fn rendezvous<T: Transport>(
+/// Quiet period after which the shutdown drain of relay reports stops.
+const DRAIN_QUIET: Duration = Duration::from_millis(500);
+
+/// Resolves on Ctrl-C or SIGTERM (`kill` from netlab scripts), so relay reports get flushed.
+async fn terminated() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+pub async fn rendezvous<T: PunchTransport>(
     json: SocketAddr,
     data: SocketAddr,
     tcfg: TransportConfig,
@@ -26,10 +41,13 @@ pub async fn rendezvous<T: Transport>(
     eprintln!("rendezvous json={} data={}", rdv.json_addr, rdv.data_addr);
     let stop = async {
         match secs {
-            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
-            None => {
-                let _ = tokio::signal::ctrl_c().await;
+            Some(s) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(s)) => {}
+                    _ = terminated() => {}
+                }
             }
+            None => terminated().await,
         }
     };
     tokio::pin!(stop);
@@ -41,6 +59,11 @@ pub async fn rendezvous<T: Transport>(
             },
             _ = &mut stop => break,
         }
+    }
+    // End open relay sessions so each prints its byte accounting before we exit.
+    rdv.stop_relays();
+    while let Ok(Some(r)) = tokio::time::timeout(DRAIN_QUIET, rdv.reports.recv()).await {
+        println!("{}", serde_json::to_string(&r)?);
     }
     Ok(())
 }
@@ -55,6 +78,8 @@ pub struct PeerArgs<'a> {
     pub nat_pair: String,
     pub wait: Duration,
     pub log: Option<&'a Path>,
+    /// Fall back to the rendezvous's relay after a failed punch.
+    pub relay: bool,
 }
 
 pub async fn peer<T: PunchTransport>(
@@ -87,12 +112,24 @@ pub async fn peer<T: PunchTransport>(
             rdv_data: a.data,
             nat_pair: a.nat_pair.clone(),
             wait: a.wait,
+            relay: a.relay,
         };
         match peer_attempt::<T>(&mut sig, &spec, tcfg.clone(), tls.clone(), &log).await {
             Ok(r) => {
                 println!("{}", serde_json::to_string(&r.report)?);
                 // Let the remote finish its side before tearing the connection down.
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                if let (Some(c), true) = (&r.conn, r.report.relay_ok == Some(true)) {
+                    let s = c.stats();
+                    log.emit(Event::Bytes {
+                        neighbor: r.report.remote,
+                        ctrl_tx: s.ctrl_tx,
+                        ctrl_rx: s.ctrl_rx,
+                        data_tx: s.data_tx,
+                        data_rx: s.data_rx,
+                        relayed: s.ctrl_tx + s.ctrl_rx + s.data_tx + s.data_rx,
+                    });
+                }
             }
             Err(e) => println!(
                 "{}",
