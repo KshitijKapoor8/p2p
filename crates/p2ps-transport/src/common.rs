@@ -88,8 +88,13 @@ pub(crate) async fn pump<R: AsyncRead + Unpin>(mut r: R, tx: Tx, stats: &Stats) 
     }
 }
 
-/// Wait until the coordinated punch instant, if any.
-/// TODO(M100): real simultaneous open / hole punching with `timeout_ms`.
+/// The tokio instant corresponding to CLOCK_MONOTONIC `ns` (now if `ns` is in the past).
+pub(crate) fn instant_at(ns: u64) -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_nanos(ns.saturating_sub(p2ps_metrics::now_ns()))
+}
+
+/// Wait until the coordinated punch instant, if any. QUIC then relies on quinn retransmitting
+/// its Initial packets; TCP performs a simultaneous open (`TcpTransport::connect_punch`).
 pub(crate) async fn wait_punch(punch: Option<PunchPlan>) {
     if let Some(p) = punch {
         let now = p2ps_metrics::now_ns();
@@ -162,5 +167,17 @@ mod tests {
         }))
         .await;
         assert!(t.elapsed() >= Duration::from_millis(19));
+    }
+
+    #[tokio::test]
+    async fn instant_at_maps_clock() {
+        let now = tokio::time::Instant::now();
+        let i = instant_at(p2ps_metrics::now_ns() + 50_000_000);
+        let d = i - now;
+        assert!(
+            d > Duration::from_millis(40) && d <= Duration::from_millis(51),
+            "{d:?}"
+        );
+        assert!(instant_at(0) <= tokio::time::Instant::now());
     }
 }

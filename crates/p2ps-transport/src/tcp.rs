@@ -2,20 +2,28 @@
 //!
 //! Every message (control and chunk) is framed sequentially on one TLS stream; `prio` is ignored.
 //! Congestion control is the netns sysctl, not set here; see [`tcp_cc_name`].
+//!
+//! Hole punching (M100) is a TCP simultaneous open from the listening port, see
+//! [`TcpTransport::connect_punch`]. With a punch, "who called connect" no longer says who is the
+//! TLS client (both did, or the peer's SYN reached our listener), so the TLS role is passed in by
+//! the caller (rule used by `p2ps-rendezvous`: lower peer id = TLS client) and is also applied to
+//! an inbound connection from the punch target.
 
-use crate::common::{inbox, pump, wait_punch, Inbox, Stats, ALPN};
+use crate::common::{inbox, instant_at, pump, wait_punch, Inbox, Stats, ALPN};
 use crate::{
     tls, Conn, ConnStats, PunchPlan, TlsMaterial, Transport, TransportConfig, TransportKind,
 };
 use p2ps_metrics::now_ns;
 use p2ps_proto::{write_frame, Chunk, Msg};
 use rustls::pki_types::ServerName;
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
@@ -39,15 +47,147 @@ fn tcp_socket(addr: SocketAddr, buf: usize) -> io::Result<TcpSocket> {
     Ok(s)
 }
 
+/// Pause between simultaneous-open attempts after a refused/unreachable connect.
+pub const PUNCH_RETRY: Duration = Duration::from_millis(200);
+
+/// Connect errors after which a punch retries with a fresh socket on the same port: the peer's
+/// side is not open yet (RST, ICMP unreachable) or a SYN timed out.
+pub(crate) fn punch_retryable(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionRefused | ConnectionReset | TimedOut | HostUnreachable | NetworkUnreachable
+    )
+}
+
+/// TLS roles of in-progress punches, keyed by the punch target's address; consulted by `accept`.
+#[derive(Default)]
+struct PunchRoles {
+    /// remote -> (we are TLS client, entry valid until this CLOCK_MONOTONIC ns).
+    roles: std::sync::Mutex<HashMap<SocketAddr, (bool, u64)>>,
+    changed: Notify,
+}
+
+impl PunchRoles {
+    fn set(&self, remote: SocketAddr, tls_client: bool, until_ns: u64) {
+        let now = now_ns();
+        let mut m = self.roles.lock().unwrap();
+        m.retain(|_, (_, until)| *until > now);
+        m.insert(remote, (tls_client, until_ns));
+        drop(m);
+        self.changed.notify_waiters();
+    }
+
+    fn get(&self, remote: SocketAddr) -> Option<bool> {
+        let now = now_ns();
+        let m = self.roles.lock().unwrap();
+        m.get(&remote).filter(|(_, u)| *u > now).map(|(c, _)| *c)
+    }
+
+    /// TLS role for an accepted connection: the registered punch role if any; otherwise server
+    /// as soon as the remote sends something (its ClientHello: the normal, non-punch case), or
+    /// client if a punch to `remote` registering us as client starts first.
+    async fn accept_role(&self, tcp: &TcpStream, remote: SocketAddr) -> bool {
+        loop {
+            let n = self.changed.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if let Some(c) = self.get(remote) {
+                return c;
+            }
+            let mut b = [0u8; 1];
+            tokio::select! {
+                _ = tcp.peek(&mut b) => return false,
+                _ = n => {}
+            }
+        }
+    }
+}
+
 pub struct TcpTransport {
     listener: TcpListener,
     local: SocketAddr,
     sock_buf: usize,
     acceptor: TlsAcceptor,
     connector: TlsConnector,
+    punch_roles: PunchRoles,
 }
 
 impl TcpTransport {
+    /// TLS handshake on an established TCP connection in the given role.
+    async fn tls(&self, tcp: TcpStream, client: bool) -> io::Result<TlsStream<TcpStream>> {
+        Ok(if client {
+            let name = ServerName::try_from(tls::SERVER_NAME).map_err(io::Error::other)?;
+            self.connector.connect(name, tcp).await?.into()
+        } else {
+            self.acceptor.accept(tcp).await?.into()
+        })
+    }
+
+    /// Simultaneous open towards `remote` from our listening port, retrying with a fresh socket
+    /// every [`PUNCH_RETRY`] on [`punch_retryable`] errors. Returns the stream and the start time
+    /// of the successful connect. `last` receives the latest retryable error.
+    async fn open_from_port(
+        &self,
+        remote: SocketAddr,
+        last: &mut Option<io::Error>,
+    ) -> io::Result<(TcpStream, u64)> {
+        loop {
+            let t0 = now_ns();
+            let s = tcp_socket(self.local, self.sock_buf)?;
+            s.bind(self.local)?;
+            match s.connect(remote).await {
+                Ok(c) => return Ok((c, t0)),
+                Err(e) if punch_retryable(&e) => {
+                    *last = Some(e);
+                    tokio::time::sleep(PUNCH_RETRY).await;
+                }
+                // AddrNotAvailable here = the 4-tuple is taken: the peer's SYN reached our
+                // listener first, so the connection arrives via `accept` instead.
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Hole punch by TCP simultaneous open (M100). Waits until `plan.at_ns`, then connects from
+    /// the listening port P to `remote` (the peer does the same towards our reflexive address).
+    /// Without a NAT, or once the peer's NAT mapping exists, the SYNs cross (or one reaches the
+    /// peer's listener) and both sides end up with the same single connection. Gives up with
+    /// `TimedOut` at `at_ns + timeout_ms`.
+    ///
+    /// `tls_client` fixes our TLS role on this connection regardless of who sent the first SYN;
+    /// both sides must pass opposite values. The role is also remembered until the deadline for
+    /// an inbound connection from `remote` (see [`Transport::accept`]).
+    /// `handshake_ns` = start of the successful connect() .. TLS finished.
+    pub async fn connect_punch(
+        &self,
+        remote: SocketAddr,
+        plan: PunchPlan,
+        tls_client: bool,
+    ) -> io::Result<TcpConn> {
+        let deadline_ns = plan.at_ns + plan.timeout_ms * 1_000_000;
+        self.punch_roles.set(remote, tls_client, deadline_ns);
+        wait_punch(Some(plan)).await;
+        let deadline = instant_at(deadline_ns);
+        let mut last = None;
+        let opened =
+            tokio::time::timeout_at(deadline, self.open_from_port(remote, &mut last)).await;
+        let (tcp, t0) = match opened {
+            Ok(r) => r?,
+            Err(_) => {
+                let last = last.map_or("none".into(), |e| e.to_string());
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("tcp punch: no connection by deadline (last error: {last})"),
+                ));
+            }
+        };
+        let s = tokio::time::timeout_at(deadline, self.tls(tcp, tls_client))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp punch: TLS by deadline"))??;
+        Ok(TcpConn::new(s, now_ns() - t0))
+    }
+
     /// Dial from our listening port (so simultaneous open is possible later); if that port
     /// cannot be used for this 4-tuple, retry from an ephemeral port.
     async fn dial(&self, remote: SocketAddr) -> io::Result<TcpStream> {
@@ -83,26 +223,32 @@ impl Transport for TcpTransport {
             sock_buf: cfg.sock_buf,
             acceptor: TlsAcceptor::from(Arc::new(tls::server_config(&tls, ALPN)?)),
             connector: TlsConnector::from(Arc::new(tls::client_config(&tls, ALPN)?)),
+            punch_roles: PunchRoles::default(),
         })
     }
 
+    /// `punch = Some(plan)`: simultaneous open as TLS client, i.e.
+    /// [`TcpTransport::connect_punch`]`(remote, plan, true)`; use that directly to choose the role.
     async fn connect(&self, remote: SocketAddr, punch: Option<PunchPlan>) -> io::Result<TcpConn> {
-        wait_punch(punch).await;
+        if let Some(plan) = punch {
+            return self.connect_punch(remote, plan, true).await;
+        }
         let t0 = now_ns();
         let tcp = self.dial(remote).await?;
-        let name = ServerName::try_from(tls::SERVER_NAME).map_err(io::Error::other)?;
-        let s = self.connector.connect(name, tcp).await?;
-        Ok(TcpConn::new(s.into(), now_ns() - t0))
+        let s = self.tls(tcp, true).await?;
+        Ok(TcpConn::new(s, now_ns() - t0))
     }
 
-    /// Next inbound connection; `handshake_ns` = TCP accept .. TLS finished.
+    /// Next inbound connection; `handshake_ns` = TCP accept .. TLS finished. TLS server unless
+    /// a punch to the remote registered us as TLS client ([`TcpTransport::connect_punch`]).
     async fn accept(&self) -> io::Result<(TcpConn, SocketAddr)> {
         loop {
             let (tcp, remote) = self.listener.accept().await?;
             let t0 = now_ns();
             tcp.set_nodelay(true)?;
-            match self.acceptor.accept(tcp).await {
-                Ok(s) => return Ok((TcpConn::new(s.into(), now_ns() - t0), remote)),
+            let client = self.punch_roles.accept_role(&tcp, remote).await;
+            match self.tls(tcp, client).await {
+                Ok(s) => return Ok((TcpConn::new(s, now_ns() - t0), remote)),
                 Err(_) => continue, // failed handshake (e.g. bad cert): wait for the next one
             }
         }
@@ -205,6 +351,168 @@ mod tests {
         let cfg = TransportConfig::default(); // QuicMulti
         let tls = TlsMaterial::generate().unwrap();
         let r = TcpTransport::bind("127.0.0.1:0".parse().unwrap(), cfg, tls).await;
+        assert!(r.is_err());
+    }
+
+    fn tcp_cfg() -> TransportConfig {
+        TransportConfig {
+            kind: TransportKind::Tcp,
+            ..Default::default()
+        }
+    }
+
+    async fn bind(tls: &TlsMaterial) -> Arc<TcpTransport> {
+        let lo = "127.0.0.1:0".parse().unwrap();
+        Arc::new(
+            TcpTransport::bind(lo, tcp_cfg(), tls.clone())
+                .await
+                .unwrap(),
+        )
+    }
+
+    fn plan(lead_ms: u64, timeout_ms: u64) -> PunchPlan {
+        PunchPlan {
+            at_ns: now_ns() + lead_ms * 1_000_000,
+            timeout_ms,
+        }
+    }
+
+    /// The one connection a side ends up with: its own dial, else its first accepted one.
+    async fn one_conn(t: Arc<TcpTransport>, remote: SocketAddr, p: PunchPlan, c: bool) -> TcpConn {
+        let acc = {
+            let t = t.clone();
+            async move { t.accept().await.map(|(c, _)| c) }
+        };
+        tokio::pin!(acc);
+        tokio::select! {
+            r = t.connect_punch(remote, p, c) => match r {
+                Ok(c) => c,
+                Err(_) => acc.await.unwrap(), // tuple taken by the inbound connection
+            },
+            r = &mut acc => r.unwrap(),
+        }
+    }
+
+    #[test]
+    fn retryable_errors() {
+        use io::ErrorKind::*;
+        for k in [
+            ConnectionRefused,
+            TimedOut,
+            HostUnreachable,
+            ConnectionReset,
+        ] {
+            assert!(punch_retryable(&io::Error::from(k)), "{k:?}");
+        }
+        for k in [AddrNotAvailable, AddrInUse, PermissionDenied, InvalidData] {
+            assert!(!punch_retryable(&io::Error::from(k)), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn roles_expire_and_overwrite() {
+        let r = PunchRoles::default();
+        let a: SocketAddr = "10.0.0.1:5".parse().unwrap();
+        let b: SocketAddr = "10.0.0.2:5".parse().unwrap();
+        assert_eq!(r.get(a), None);
+        r.set(a, true, now_ns() + 1_000_000_000);
+        r.set(b, false, now_ns().saturating_sub(1));
+        assert_eq!(r.get(a), Some(true));
+        assert_eq!(r.get(b), None, "expired");
+        r.set(a, false, now_ns() + 1_000_000_000);
+        assert_eq!(r.get(a), Some(false));
+    }
+
+    /// Both sides punch at the same instant with opposite TLS roles: one working connection each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn simultaneous_open_both_ways() {
+        let tls = TlsMaterial::generate().unwrap();
+        let (a, b) = (bind(&tls).await, bind(&tls).await);
+        let p = plan(30, 3000);
+        let (ca, cb) = tokio::join!(
+            one_conn(a.clone(), b.local_addr(), p, true),
+            one_conn(b.clone(), a.local_addr(), p, false),
+        );
+        let m = Msg::Have { sent_ns: 1, seq: 7 };
+        ca.send_ctrl(&m).await.unwrap();
+        assert_eq!(cb.recv().await.unwrap(), Some(m.clone()));
+        cb.send_ctrl(&m).await.unwrap();
+        assert_eq!(ca.recv().await.unwrap(), Some(m));
+    }
+
+    /// Nothing listens at first (RST): the punch keeps retrying from the same port and succeeds
+    /// once the peer's endpoint appears.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn retries_until_peer_listens() {
+        let tls = TlsMaterial::generate().unwrap();
+        let a = bind(&tls).await;
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let b = TcpTransport::bind(addr, tcp_cfg(), tls.clone())
+                .await
+                .unwrap();
+            b.accept().await.unwrap()
+        };
+        let (ra, (cb, from)) = tokio::join!(a.connect_punch(addr, plan(10, 3000), true), late);
+        let ca = ra.unwrap();
+        assert_eq!(from, a.local_addr(), "dialed from the listening port");
+        let m = Msg::Have { sent_ns: 1, seq: 1 };
+        ca.send_ctrl(&m).await.unwrap();
+        assert_eq!(cb.recv().await.unwrap(), Some(m));
+    }
+
+    #[tokio::test]
+    async fn gives_up_at_deadline() {
+        let tls = TlsMaterial::generate().unwrap();
+        let a = bind(&tls).await;
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let t = std::time::Instant::now();
+        let e = a
+            .connect_punch(dead, plan(10, 500), true)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(e.to_string().contains("refused"), "{e}");
+        assert!(t.elapsed() >= Duration::from_millis(500));
+        assert!(t.elapsed() < Duration::from_millis(1500));
+    }
+
+    /// The peer's SYN reached our listener while we are the punch's TLS client: `accept` must
+    /// play TLS client, the dialer TLS server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn accept_uses_registered_client_role() {
+        let tls = TlsMaterial::generate().unwrap();
+        let (a, b) = (bind(&tls).await, bind(&tls).await);
+        let p = plan(0, 3000);
+        let acc = async { a.accept().await.unwrap() };
+        // Register our role only after the inbound connection is waiting in accept.
+        let reg = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            a.punch_roles
+                .set(b.local_addr(), true, p.at_ns + 3_000_000_000);
+        };
+        let (rb, (ca, _), ()) = tokio::join!(b.connect_punch(a.local_addr(), p, false), acc, reg);
+        let cb = rb.unwrap();
+        let m = Msg::Have { sent_ns: 1, seq: 2 };
+        cb.send_ctrl(&m).await.unwrap();
+        assert_eq!(ca.recv().await.unwrap(), Some(m));
+    }
+
+    /// A peer with a different certificate is rejected (TLS authenticates the punched link).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn punch_rejects_foreign_cert() {
+        let a = bind(&TlsMaterial::generate().unwrap()).await;
+        let b = bind(&TlsMaterial::generate().unwrap()).await;
+        let bb = b.clone();
+        tokio::spawn(async move { while bb.accept().await.is_ok() {} });
+        let r = a.connect_punch(b.local_addr(), plan(0, 1000), true).await;
         assert!(r.is_err());
     }
 }
