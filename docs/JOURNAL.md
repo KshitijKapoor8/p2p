@@ -332,3 +332,20 @@
   - Time to connection, the slower side's median: TCP **201.7 ms** (≈ 2.5 RTT: SYN crossing, then the TLS 1.3 handshake) against QUIC **82.4 ms** (≈ 1 RTT).
 - **H4 status (exploratory, this testbed):** "symmetric↔symmetric fails and falls back to relay for both transports" is supported. **"TCP simultaneous-open succeeds less often than UDP punching" is not supported** with silent-drop NATs at 0% loss, which is consistent with Trautwein et al. (RELATED_WORK §5). The hypothesis text is unchanged (frozen); the verdict goes in RESULTS.
 - **Next:** the same matrix at 5% loss (`PUNCH_LOSS=5`). TCP's 1 s initial SYN retransmission timer could make it miss the 5 s deadline more often than QUIC with its 3×PTO.
+
+## 2026-11-27 (resumed): H4 at 5% loss. A QUIC punch failure that was our bug, not QUIC's
+- **First run** (`results/h4-punch-loss5`, 9c1bbd7). TCP 60/60 on EIM-family pairs. QUIC **56/60**: eim/eim-eif 17/20, eim/eim-adf 19/20.
+  - Every QUIC failure showed the higher-id side succeeding (it kept the lower side's dialed connection and closed its own dialed duplicate). The lower side's dialed connection, the same connection, was then reported "connection lost".
+  - **Diagnosis:** closing the duplicate immediately, while both QUIC connections share one 4-tuple and handshakes are slowed by loss, killed the kept connection on one side. The exact quinn mechanism was not isolated.
+- **Fix** (punch.rs): tie-break losers are now closed after `LOSER_GRACE` = 2 s, never immediately.
+- **Rerun** (`results/h4-punch-loss5-fix`): QUIC **60/60** on EIM-family pairs. eim/edm and edm/edm remain 0/20. **This confirms the failures were an implementation artifact; reporting them as a QUIC property would have been wrong.** The first run is kept on disk and labelled pre-fix. The TCP numbers from that run are unaffected (TCP has a single connection, so no duplicate).
+- **Time to connection, max over both sides, successful attempts on the 5 punchable pairs (n=100 each):**
+
+  | | p50 | p90 | p99 |
+  |---|---|---|---|
+  | TCP, 0% loss | 202 ms | 202 ms | 242 ms |
+  | QUIC, 0% loss | 82 ms | 122 ms | 123 ms |
+  | TCP, 5% loss | 202 ms | 1163 ms | 2241 ms |
+  | QUIC, 5% loss | 122 ms | 734 ms | 2203 ms |
+
+- **H4 reading so far (exploratory):** success rates are identical for TCP and UDP per NAT class at 0% and 5% loss. Loss inflates the time tail of both; TCP's 1 s SYN retransmission timer gives it a fatter p90. "TCP simultaneous-open succeeds less often" is **not supported** on silent-drop emulated NATs within a 5 s deadline. With a shorter deadline (< 1.2 s), TCP would fail more often. Deadline sensitivity can be computed from these same data.

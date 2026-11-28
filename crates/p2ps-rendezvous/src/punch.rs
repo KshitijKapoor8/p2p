@@ -61,6 +61,19 @@ impl PunchTransport for TcpTransport {
     }
 }
 
+/// Tie-break losers are closed only after this grace period, never immediately. With QUIC both
+/// dials share one 4-tuple; closing the duplicate while the kept connection's handshake was still
+/// completing under loss made the kept connection fail on the lower-id side in 4/60 EIM-pair
+/// attempts at 5% loss (JOURNAL 2026-11-27, H4 loss5).
+pub const LOSER_GRACE: Duration = Duration::from_secs(2);
+
+fn defer_close<C: Conn>(c: Arc<C>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(LOSER_GRACE).await;
+        c.close();
+    });
+}
+
 /// After the deadline, how long to wait for the dial's own give-up error (report only).
 const DEADLINE_GRACE: Duration = Duration::from_millis(100);
 
@@ -208,12 +221,16 @@ pub async fn punch<T: PunchTransport>(
     let port = t.local_addr().port();
     let lower = keep_dialed(me, remote_id);
     let (first_ns, dial_up) = (AtomicU64::new(0), AtomicBool::new(false));
+    // The dialed connection is published here as soon as it is up, so a tie-break loser can be
+    // closed after LOSER_GRACE instead of being dropped with this future.
+    let dialed_slot: std::sync::Mutex<Option<Arc<T::Conn>>> = std::sync::Mutex::new(None);
     let dial = async {
-        let c = t.punch_connect(remote, plan, lower).await?;
+        let c = Arc::new(t.punch_connect(remote, plan, lower).await?);
         mark(&first_ns);
         dial_up.store(true, Relaxed);
+        *dialed_slot.lock().unwrap() = Some(c.clone());
         c.send_ctrl(&hello(me, port)).await?;
-        expect_hello(&c, remote_id).await?;
+        expect_hello(&*c, remote_id).await?;
         Ok::<_, io::Error>(c)
     };
     tokio::pin!(dial);
@@ -221,6 +238,7 @@ pub async fn punch<T: PunchTransport>(
     tokio::pin!(sleep);
 
     let mut accepted: Option<(T::Conn, SocketAddr)> = None; // L only: fallback
+    let mut dialed_kept: Option<Arc<T::Conn>> = None;
     let (mut dial_done, mut dial_error) = (false, None);
     let mut chosen: Option<(T::Conn, Kept, SocketAddr)> = None;
     loop {
@@ -241,7 +259,7 @@ pub async fn punch<T: PunchTransport>(
                 dial_done = true;
                 match r {
                     Ok(c) => {
-                        chosen = Some((c, Kept::Dialed, remote));
+                        dialed_kept = Some(c);
                         break;
                     }
                     Err(e) => dial_error = Some(e.to_string()),
@@ -275,14 +293,26 @@ pub async fn punch<T: PunchTransport>(
             },
         );
     }
-    // Losers: an unused accepted connection is closed here, a pending dial when `dial` drops.
+    // A completed dial future holds no reference; take the slot's, then unwrap the kept one.
+    let slot = dialed_slot.lock().unwrap().take();
+    if let Some(c) = dialed_kept {
+        drop(slot);
+        match Arc::try_unwrap(c) {
+            Ok(c) => chosen = Some((c, Kept::Dialed, remote)),
+            Err(_) => unreachable!("dial future dropped; no other references"),
+        }
+    } else if let Some(c) = slot {
+        // Dialed connection is a tie-break loser (or unconfirmed): close it after a grace period.
+        defer_close(c);
+    }
+    // Losers: an unused accepted connection is also closed after the grace period.
     let closed_duplicate = match &chosen {
         Some((_, Kept::Dialed, _)) => accepted.is_some(),
         Some((_, Kept::Accepted, _)) => dial_up.load(Relaxed),
         None => false,
     };
     if let Some((c, _)) = accepted {
-        c.close();
+        defer_close(Arc::new(c));
     }
     let first = first_ns.load(Relaxed);
     let end = if chosen.is_some() && first > 0 {
