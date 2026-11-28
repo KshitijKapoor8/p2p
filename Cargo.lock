@@ -481,10 +481,14 @@ dependencies = [
 name = "p2ps-rendezvous"
 version = "0.1.0"
 dependencies = [
+ "p2ps-metrics",
  "p2ps-proto",
+ "p2ps-transport",
  "rand 0.8.8",
  "rand_chacha",
  "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

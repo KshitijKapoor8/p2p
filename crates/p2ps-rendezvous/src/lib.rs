@@ -1,4 +1,14 @@
-//! Rendezvous (DESIGN §3). M75 scope: seeded overlay graph. Punching/reflection/relay in M100.
+//! Rendezvous (DESIGN §3).
+//!
+//! - [`build_graph`]: seeded overlay graph, computed offline by the harness (transport experiments).
+//! - [`server`] / [`client`] / [`punch`]: online rendezvous for the NAT experiments (H4, M10):
+//!   JSON-lines signalling ([`signal`]), reflexive-address discovery over the data transport, and
+//!   coordinated punching generic over `Transport`. Relay fallback is M100.
+
+pub mod client;
+pub mod punch;
+pub mod server;
+pub mod signal;
 
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
