@@ -31,9 +31,15 @@ for ((i = 0; i < n; i++)); do
   # Fairness (DESIGN §5): same CC and no slow-start-after-idle for kernel TCP, ECN off.
   ip netns exec "$ns" sysctl -qw net.ipv4.tcp_congestion_control=cubic \
     net.ipv4.tcp_slow_start_after_idle=0 net.ipv4.tcp_ecn=0
-  # No offloads anywhere on the path, so netem sees real MTU-sized packets for both transports.
+  # No segmentation offloads anywhere on the path, so every qdisc sees individual MTU-sized packets
+  # for BOTH transports. tx-udp-segmentation is separate from gso/tso: left on, quinn's UDP-GSO
+  # super-packets reach netem unsegmented and are dropped as a unit (correlated loss for QUIC only).
   for x in "$ns v$i" "$acc a$i" "$acc b$i" "p2ps-rt c$i"; do
-    set -- $x; ip netns exec "$1" ethtool -K "$2" tso off gso off gro off >/dev/null 2>&1 || true
+    set -- $x
+    ip netns exec "$1" ethtool -K "$2" tso off gso off gro off tx-udp-segmentation off >/dev/null
+    if ip netns exec "$1" ethtool -k "$2" | grep -Eq '^(tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload|tx-udp-segmentation): on'; then
+      echo "offload still on for $2 in $1" >&2; exit 1
+    fi
   done
 done
 echo "netlab up: $n nodes"

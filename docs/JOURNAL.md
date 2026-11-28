@@ -89,3 +89,15 @@
 - **N8:** per-node CPU via `wait4` rusage. A node using > 1.5 cores on average makes the run INVALID.
 - **N10:** THREATS #18–21 added.
 - **B1 leftover (socket buffer readback):** closed by argument rather than getsockopt. The effective buffer is min(request, rmem/wmem_max), with the kernel doubling for bookkeeping. `rmem_max`/`wmem_max` are now read back per node netns, and the run is INVALID if they are below the request. That pins the effective size.
+
+## 2026-11-27 (post-reboot): First netlab smoke. The measured-loss check caught a QUIC-only loss bias
+- **Run.** `results/smoke-netlab-arms`, binary cbe12fd: 4 arms × {0, 2}% × 80 ms, 30 s, seed 1.
+- **Symptom.** At 0% loss, every arm passed. At 2% configured loss:
+  - TCP: measured path loss **2.09%** (valid).
+  - QUIC-multi, QUIC-multi-RR, QUIC-single: **0.96–0.97%**, all flagged INVALID by `LossCheck`.
+- **Root cause.** veth has a separate `tx-udp-segmentation` feature that `up.sh` did not disable (it only disabled tso/gso/gro). quinn's UDP-GSO super-packets therefore reached the netem qdiscs in the access netns unsegmented.
+  - qdisc `Sent pkt` counts GSO segments, but a netem loss event drops the whole skb and counts 1 in `dropped`. So the counter under-reported loss.
+  - **More importantly, QUIC's "random" loss was really correlated burst loss:** every datagram in a GSO batch was lost together. TCP saw true per-packet random loss.
+  - Evidence: one qdisc showed 26 drops out of 5132 packets at a configured 1.005% per qdisc (about 51 expected). `ethtool -k v1` showed `tx-udp-segmentation: on`.
+- **Fix.** `up.sh` now disables `tx-udp-segmentation` and fails loudly if any segmentation or GRO offload stays on (previously a silent `|| true`). Verified: `tx-udp-segmentation: off` on node and access veths.
+- **Data status.** The QUIC runs of this smoke are INVALID; they are kept on disk and flagged. Had the loss check not existed, every QUIC arm would have faced a different loss process than TCP. This would have **biased H1 in an unknown direction**: fewer loss events, but burstier ones. That justifies the integrity check (review B4/N9).
