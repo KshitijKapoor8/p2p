@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Apply link conditions (DESIGN §9) to every access link.
+# Usage: shape.sh <rtt_ms> <loss_pct> <random|ge> <up_mbps> <down_mbps> <src_up_mbps>
+# A node-to-node packet crosses 2 netem qdiscs (sender v<i> egress = upload, receiver r<j> egress =
+# download), so each qdisc gets one-way delay rtt/4 and loss p_link = 1 - sqrt(1 - p).
+# GE: simple Gilbert model, loss 100% in Bad, mean burst 4 packets (r = 25%), p = L*r/(1-L).
+set -euo pipefail
+rtt=$1 loss=$2 burst=$3 up=$4 down=$5 srcup=$6
+read -r d pl gp gr <<<"$(python3 -c "
+import math
+rtt,L=$rtt,$loss/100
+pl=1-math.sqrt(1-L)
+r=0.25
+p=pl*r/(1-pl) if pl<1 else 1
+print(f'{rtt/4:.3f} {100*pl:.6f} {100*p:.6f} {100*r:.6f}')")"
+lossarg=()
+if [[ $(python3 -c "print(1 if $loss>0 else 0)") == 1 ]]; then
+  if [[ $burst == ge ]]; then lossarg=(loss gemodel "${gp}%" "${gr}%" 100% 0%); else lossarg=(loss random "${pl}%"); fi
+fi
+apply() { # ns dev rate_mbps
+  local ns=$1 dev=$2 rate=$3
+  ip netns exec "$ns" tc qdisc del dev "$dev" root 2>/dev/null || true
+  ip netns exec "$ns" tc qdisc add dev "$dev" root handle 1: netem delay "${d}ms" "${lossarg[@]}" limit 100000
+  ip netns exec "$ns" tc qdisc add dev "$dev" parent 1: handle 10: tbf rate "${rate}mbit" burst 32kb latency 500ms
+}
+for ns in $(ip netns list | awk '{print $1}' | grep '^p2ps-n'); do
+  i=${ns#p2ps-n}
+  if [[ $i == 0 ]]; then apply "$ns" "v$i" "$srcup"; else apply "$ns" "v$i" "$up"; fi
+  apply p2ps-rt "r$i" "$down"
+done
+echo "shaped: rtt=${rtt}ms loss=${loss}% ($burst) per-qdisc delay=${d}ms loss=${pl}%"
