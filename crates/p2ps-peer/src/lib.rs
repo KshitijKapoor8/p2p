@@ -8,10 +8,10 @@ use bytes::Bytes;
 use p2ps_metrics::{now_ns, Event, EventLog};
 use p2ps_proto::{bitmap_seqs, make_bitmap, Chunk, Msg, PeerId, Role, Seq};
 use p2ps_sched::{assign, Candidate, SchedKind, Scheduler};
-use p2ps_transport::{Conn, Transport};
+use p2ps_transport::{Conn, ConnStats, Transport};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,12 +99,14 @@ struct Node<C: Conn> {
     sched: Box<dyn Scheduler>,
     rng: ChaCha8Rng,
     po: Playout,
+    /// Neighbors whose link runs through a relay (NAT runs).
+    relayed: HashSet<PeerId>,
 }
 
 /// Run one node until `cfg.end_ns`.
 pub async fn run<T: Transport>(cfg: NodeConfig, transport: T, log: Arc<EventLog>) -> Result<()> {
     let transport = Arc::new(transport);
-    let (tx, mut rx) = mpsc::unbounded_channel::<Ev<T::Conn>>();
+    let (tx, rx) = mpsc::unbounded_channel::<Ev<T::Conn>>();
 
     sleep_until(cfg.join_ns).await;
     log.emit(Event::Join);
@@ -165,6 +167,48 @@ pub async fn run<T: Transport>(cfg: NodeConfig, transport: T, log: Arc<EventLog>
             }
         });
     }
+    event_loop(cfg, tx, rx, log, HashSet::new()).await
+}
+
+/// An overlay link set up before the run (NAT runs: punched or relayed by the rendezvous). The
+/// connection must be clean: any HELLO exchange is already consumed.
+pub struct Link<C> {
+    pub peer: PeerId,
+    pub conn: C,
+    /// The link runs through a relay: its `Event::Bytes` carry `relayed` = all four counters.
+    pub relayed: bool,
+}
+
+/// Run one node over pre-established `links` until `cfg.end_ns` (`cfg.dial` is ignored). At
+/// join every link becomes a neighbor; there is no accept loop, no dial and no `ConnUp` (the
+/// setup phase logged those). Everything after that is the same code as [`run`].
+pub async fn run_established<C: Conn>(
+    cfg: NodeConfig,
+    links: Vec<Link<C>>,
+    log: Arc<EventLog>,
+) -> Result<()> {
+    let (tx, rx) = mpsc::unbounded_channel::<Ev<C>>();
+    sleep_until(cfg.join_ns).await;
+    log.emit(Event::Join);
+    let mut relayed = HashSet::new();
+    for l in links {
+        if l.relayed {
+            relayed.insert(l.peer);
+        }
+        let _ = tx.send(Ev::NewConn(l.peer, Arc::new(l.conn)));
+    }
+    event_loop(cfg, tx, rx, log, relayed).await
+}
+
+/// The node event loop shared by [`run`] and [`run_established`]: source publisher, then
+/// neighbors, pull loop, buffer maps, playout and byte logging until `cfg.end_ns`.
+async fn event_loop<C: Conn>(
+    cfg: NodeConfig,
+    tx: mpsc::UnboundedSender<Ev<C>>,
+    mut rx: mpsc::UnboundedReceiver<Ev<C>>,
+    log: Arc<EventLog>,
+    relayed: HashSet<PeerId>,
+) -> Result<()> {
     // Source publisher.
     if cfg.role == Role::Source {
         let (tx, c) = (tx.clone(), cfg.clone());
@@ -189,6 +233,7 @@ pub async fn run<T: Transport>(cfg: NodeConfig, transport: T, log: Arc<EventLog>
         inflight: HashMap::new(),
         timed_out_from: HashMap::new(),
         po: Playout::default(),
+        relayed,
     };
 
     let mut tick = tokio::time::interval(Duration::from_millis(node.cfg.tick_ms));
@@ -218,6 +263,15 @@ pub async fn run<T: Transport>(cfg: NodeConfig, transport: T, log: Arc<EventLog>
         n.conn.close();
     }
     Ok(())
+}
+
+/// `relayed` field of `Event::Bytes`: every app byte of a relayed link, 0 otherwise.
+fn relayed_bytes(relayed: bool, s: &ConnStats) -> u64 {
+    if relayed {
+        s.ctrl_tx + s.ctrl_rx + s.data_tx + s.data_rx
+    } else {
+        0
+    }
 }
 
 async fn sleep_until(t_ns: u64) {
@@ -444,7 +498,7 @@ impl<C: Conn> Node<C> {
                 ctrl_rx: s.ctrl_rx,
                 data_tx: s.data_tx,
                 data_rx: s.data_rx,
-                relayed: 0,
+                relayed: relayed_bytes(self.relayed.contains(&pid), &s),
             });
         }
     }
@@ -593,4 +647,177 @@ pub async fn bind_and_run<T: Transport>(
 ) -> Result<()> {
     let t = T::bind(addr, tcfg, tls).await.context("bind")?;
     run(cfg, t, log).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p2ps_transport::quic::QuicTransport;
+    use p2ps_transport::tcp::TcpTransport;
+    use p2ps_transport::{TlsMaterial, TransportConfig, TransportKind};
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[test]
+    fn relayed_bytes_counts_all_four_only_on_relayed_links() {
+        let s = ConnStats {
+            ctrl_tx: 1,
+            ctrl_rx: 2,
+            data_tx: 30,
+            data_rx: 400,
+            handshake_ns: 9,
+        };
+        assert_eq!(relayed_bytes(true, &s), 433);
+        assert_eq!(relayed_bytes(false, &s), 0);
+    }
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Buf {
+        fn events(&self) -> Vec<serde_json::Value> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+    }
+
+    /// A clean connected pair (the dialer's HELLO, which makes a QUIC control stream visible,
+    /// is consumed), as the punch/relay setup hands it over.
+    async fn pair<T: Transport>(kind: TransportKind) -> (T, T, T::Conn, T::Conn) {
+        let tls = TlsMaterial::generate().unwrap();
+        let tcfg = TransportConfig {
+            kind,
+            ..Default::default()
+        };
+        let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let a = T::bind(lo, tcfg.clone(), tls.clone()).await.unwrap();
+        let b = T::bind(lo, tcfg, tls).await.unwrap();
+        let (ca, cb) = tokio::join!(
+            async {
+                let c = a.connect(b.local_addr(), None).await.unwrap();
+                c.send_ctrl(&Msg::Hello {
+                    peer_id: 0,
+                    role: Role::Source,
+                    listen_port: 0,
+                })
+                .await
+                .unwrap();
+                c
+            },
+            async {
+                let (c, _) = b.accept().await.unwrap();
+                assert!(matches!(c.recv().await, Ok(Some(Msg::Hello { .. }))));
+                c
+            }
+        );
+        (a, b, ca, cb)
+    }
+
+    fn node_cfg(id: PeerId, role: Role, t0: u64, join: u64, end: u64) -> NodeConfig {
+        NodeConfig {
+            id,
+            role,
+            t0_ns: t0,
+            join_ns: join,
+            end_ns: end,
+            chunk_ms: 200,
+            delta_ms: 1000,
+            window: 10,
+            bm_interval_ms: 100,
+            tick_ms: 20,
+            max_inflight: 4,
+            req_timeout_ms: 1000,
+            startup_chunks: 2,
+            start_lag: 2,
+            sched: SchedKind::Hybrid { urgent: 3 },
+            seed: id as u64,
+            dial: vec![],
+            chunk_sizes: if role == Role::Source {
+                vec![20_000; 15]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    /// Source and one peer over a pre-established link that the peer marks relayed: chunks
+    /// flow, `relayed` in the peer's byte events is the sum of all four counters (0 at the
+    /// source), and no `conn_up` is logged.
+    async fn established_flow<T: Transport>(kind: TransportKind) {
+        let (_ta, _tb, c_src, c_peer) = pair::<T>(kind).await;
+        let t0 = now_ns() + 300 * MS;
+        let end = t0 + 4500 * MS;
+        let (ls, lp) = (Buf::default(), Buf::default());
+        let log_s = Arc::new(EventLog::from_writer(Box::new(ls.clone()), "src"));
+        let log_p = Arc::new(EventLog::from_writer(Box::new(lp.clone()), "p1"));
+        let src = run_established(
+            node_cfg(0, Role::Source, t0, t0, end),
+            vec![Link {
+                peer: 1,
+                conn: c_src,
+                relayed: false,
+            }],
+            log_s,
+        );
+        let peer = run_established(
+            node_cfg(1, Role::Peer, t0, t0 + 100 * MS, end),
+            vec![Link {
+                peer: 0,
+                conn: c_peer,
+                relayed: true,
+            }],
+            log_p,
+        );
+        let (a, b) = tokio::join!(src, peer);
+        a.unwrap();
+        b.unwrap();
+        let (es, ep) = (ls.events(), lp.events());
+        let kind_of = |e: &serde_json::Value| e["ev"].as_str().unwrap().to_string();
+        for ev in [&es, &ep] {
+            assert!(!ev.iter().any(|e| kind_of(e) == "conn_up"), "no conn_up");
+            assert_eq!(kind_of(&ev[0]), "join");
+        }
+        let rx = ep
+            .iter()
+            .filter(|e| kind_of(e) == "chunk_rx" && e["dup"] == false)
+            .count();
+        assert!(rx >= 8, "only {rx} chunks received");
+        let first_ctrl = ep.iter().find(|e| kind_of(e) == "ctrl_rx").unwrap();
+        assert_eq!(first_ctrl["type"], "buffermap", "clean link: no HELLO");
+        let total = |e: &serde_json::Value| {
+            ["ctrl_tx", "ctrl_rx", "data_tx", "data_rx"]
+                .iter()
+                .map(|k| e[k].as_u64().unwrap())
+                .sum::<u64>()
+        };
+        let pb: Vec<_> = ep.iter().filter(|e| kind_of(e) == "bytes").collect();
+        let sb: Vec<_> = es.iter().filter(|e| kind_of(e) == "bytes").collect();
+        assert!(!pb.is_empty() && !sb.is_empty());
+        for e in &pb {
+            assert_eq!(e["relayed"].as_u64().unwrap(), total(e), "{e}");
+        }
+        assert!(pb.last().unwrap()["relayed"].as_u64().unwrap() > 100_000);
+        assert!(sb.iter().all(|e| e["relayed"] == 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_established_quic_multi() {
+        established_flow::<QuicTransport>(TransportKind::QuicMulti).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_established_tcp() {
+        established_flow::<TcpTransport>(TransportKind::Tcp).await;
+    }
 }

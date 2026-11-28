@@ -466,6 +466,7 @@ dependencies = [
  "p2ps-transport",
  "rand 0.8.8",
  "rand_chacha",
+ "serde_json",
  "tokio",
 ]
 
