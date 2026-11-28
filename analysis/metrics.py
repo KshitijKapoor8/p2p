@@ -106,9 +106,9 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
                 order.append(s)
                 uniq += e["size"]
                 hop_delay.setdefault(e["hop"], []).append((e["t"] - e["pub_ns"]) / NS)
-        elif ev == "ctrl_rx" and e["type"] in ("request", "buffermap", "have"):
+        elif ev == "ctrl_rx" and e["type"] in ("request", "buffermap"):  # M7 per DESIGN §8
             ctrl_lat.append((e["t"] - e["sent_ns"]) / NS)
-        elif ev == "conn_up":
+        elif ev == "conn_up" and e["initiator"]:  # M9: dial side only (review N5)
             hs.append(e["handshake_ns"] / NS)
         elif ev == "play_start":
             play_start = e["t"]
@@ -204,3 +204,28 @@ def bootstrap_ci(x, n=10_000, seed=0, alpha=0.05) -> tuple[float, float, float]:
     rng = np.random.default_rng(seed)
     means = rng.choice(x, size=(n, len(x)), replace=True).mean(axis=1)
     return float(x.mean()), float(np.quantile(means, alpha / 2)), float(np.quantile(means, 1 - alpha / 2))
+
+
+def paired_stats(d) -> dict:
+    """Paired-difference summary: mean, bootstrap CI, t CI, Wilcoxon p (review N6).
+
+    With n<=5 the percentile bootstrap undercovers; the t interval is reported alongside and the
+    wider of the two should be used for claims.
+    """
+    from scipy import stats
+
+    x = np.asarray([v for v in d if not np.isnan(v)], dtype=float)
+    n = len(x)
+    out = {"n": n, "mean": float("nan"), "boot_lo": float("nan"), "boot_hi": float("nan"),
+           "t_lo": float("nan"), "t_hi": float("nan"), "wilcoxon_p": float("nan")}
+    if n == 0:
+        return out
+    m, blo, bhi = bootstrap_ci(x)
+    out.update(mean=m, boot_lo=blo, boot_hi=bhi)
+    if n >= 2:
+        se = x.std(ddof=1) / np.sqrt(n)
+        h = stats.t.ppf(0.975, n - 1) * se
+        out.update(t_lo=m - h, t_hi=m + h)
+        if np.any(x != 0):
+            out["wilcoxon_p"] = float(stats.wilcoxon(x).pvalue)
+    return out

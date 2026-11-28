@@ -274,7 +274,7 @@ pub struct SweepConfig {
     pub seeds: Vec<u64>,
 }
 
-/// Seeds outermost, transports innermost: the arms of a pair run back-to-back.
+/// Seeds outermost, transports innermost (rotated per seed): the arms of a pair run back-to-back.
 pub fn sweep(
     path: &Path,
     out: &Path,
@@ -285,11 +285,15 @@ pub fn sweep(
     let total =
         sc.seeds.len() * sc.loss_pct.len() * sc.rtt_ms.len() * sc.burst.len() * sc.transports.len();
     let mut i = 0;
-    for &seed in &sc.seeds {
+    for (si, &seed) in sc.seeds.iter().enumerate() {
         for &loss in &sc.loss_pct {
             for &rtt in &sc.rtt_ms {
                 for burst in &sc.burst {
-                    for t in &sc.transports {
+                    // Rotate arm order per seed so no arm always runs first (review N7).
+                    let k = sc.transports.len();
+                    let order: Vec<&String> =
+                        (0..k).map(|j| &sc.transports[(j + si) % k]).collect();
+                    for t in order {
                         i += 1;
                         let mut rc = base.clone();
                         rc.name = sc.name.clone();

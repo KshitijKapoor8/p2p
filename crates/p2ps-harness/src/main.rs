@@ -186,9 +186,11 @@ fn run(rc: &RunConfig, config_path: &Path, out: &Path) -> Result<PathBuf> {
         children.push((spec.name.clone(), cmd.spawn().context("spawn node")?));
     }
     let mut exits = Vec::new();
-    for (name, mut c) in children {
-        let st = c.wait()?;
-        exits.push((name, st.code().unwrap_or(-1)));
+    let mut node_cpu = Vec::new();
+    for (name, c) in children {
+        let (code, cpu_s) = wait_rusage(c);
+        exits.push((name.clone(), code));
+        node_cpu.push((name, cpu_s));
     }
     let cpu = cpu.stop();
     let loss_check = q_before
@@ -204,10 +206,31 @@ fn run(rc: &RunConfig, config_path: &Path, out: &Path) -> Result<PathBuf> {
         cpu,
         exits,
         loss_check,
+        node_cpu,
     )?;
     std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&m)?)?;
     if !m.invalid_reasons.is_empty() {
         eprintln!("INVALID run {}: {:?}", dir.display(), m.invalid_reasons);
     }
     Ok(dir)
+}
+
+/// Wait for a child and return (exit code, user+sys CPU seconds) via wait4 (review N8).
+fn wait_rusage(c: std::process::Child) -> (i32, f64) {
+    let pid = c.id() as libc::pid_t;
+    let mut status: libc::c_int = 0;
+    // SAFETY: zeroed rusage is a valid out-parameter; pid is our own unreaped child.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
+    std::mem::forget(c); // already reaped
+    if r < 0 {
+        return (-1, f64::NAN);
+    }
+    let code = if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else {
+        -1
+    };
+    let t = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6;
+    (code, t(ru.ru_utime) + t(ru.ru_stime))
 }

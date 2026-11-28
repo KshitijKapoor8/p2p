@@ -14,6 +14,8 @@ use std::time::Duration;
 
 /// Peak host CPU (fraction of all cores) above which a run is INVALID.
 pub const CPU_INVALID: f64 = 0.80;
+/// Mean cores used by one node over the run above which it is considered CPU-bound (INVALID).
+pub const NODE_CORES_INVALID: f64 = 1.5;
 
 pub fn sha256_file(p: &Path) -> Result<String> {
     let b = std::fs::read(p)?;
@@ -124,6 +126,8 @@ pub struct Manifest {
     pub loss_check: Option<LossCheck>,
     /// (netns, "cc ssai ecn rmem_max wmem_max") per node; netlab mode only.
     pub node_sysctls: Vec<(String, String)>,
+    /// (node, user+sys CPU seconds) and mean cores used over the run window.
+    pub node_cpu: Vec<(String, f64, f64)>,
     pub invalid_reasons: Vec<String>,
 }
 
@@ -140,7 +144,13 @@ impl Manifest {
         cpu: CpuStats,
         exits: Vec<(String, i32)>,
         loss_check: Option<LossCheck>,
+        node_cpu: Vec<(String, f64)>,
     ) -> Result<Self> {
+        let wall_s = (end_ns.saturating_sub(t0_ns)) as f64 / 1e9 + 2.0;
+        let node_cpu: Vec<(String, f64, f64)> = node_cpu
+            .into_iter()
+            .map(|(n, c)| (n, c, c / wall_s))
+            .collect();
         let cpu_model = std::fs::read_to_string("/proc/cpuinfo")
             .ok()
             .and_then(|s| {
@@ -175,6 +185,12 @@ impl Manifest {
                 invalid.push(format!("{ns} sysctl mismatch: {v}"));
             }
         }
+        for (n, _, cores) in &node_cpu {
+            // Each node runs a 2-worker tokio runtime; sustained >1.5 cores means it was CPU-bound.
+            if *cores > NODE_CORES_INVALID {
+                invalid.push(format!("{n} used {cores:.2} cores (> {NODE_CORES_INVALID})"));
+            }
+        }
         if rc.net.mode == "loopback" {
             invalid.push("loopback mode: sanity only, no network emulation".into());
         }
@@ -206,6 +222,7 @@ impl Manifest {
             exits,
             loss_check,
             node_sysctls,
+            node_cpu,
             invalid_reasons: invalid,
         })
     }

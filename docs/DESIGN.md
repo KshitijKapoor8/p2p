@@ -96,13 +96,13 @@ Async fn in traits is used natively (Rust ≥1.75). The peer is generic over `T`
 |---|---|---|
 | CC | `CubicConfig` | `net.ipv4.tcp_congestion_control=cubic`, set in every netns |
 | Initial window | set explicitly to 14480 B (quinn's default is 12000 B), matching Linux IW10 at MSS 1448 | IW10 (kernel default) |
-| Slow start after idle | quinn never resets cwnd on idle (verified in quinn-proto 0.11.19) | `net.ipv4.tcp_slow_start_after_idle=0` in every netns | `net.ipv4.tcp_slow_start_after_idle=0` in every netns |
+| Slow start after idle | quinn never resets cwnd on idle (verified in quinn-proto 0.11.19) | `net.ipv4.tcp_slow_start_after_idle=0` in every netns |
 | TLS | rustls 0.23, same provider (ring), TLS13_AES_128_GCM_SHA256 only, ECDSA P-256 self-signed, no resumption or 0-RTT | identical |
 | Nagle | n/a | `TCP_NODELAY` |
-| Buffers / windows | `SO_SNDBUF`/`SO_RCVBUF` = 4 MiB; `receive_window` = `stream_receive_window` = `send_window` = 4 MiB; `max_concurrent_uni_streams` = 1024 | `SO_SNDBUF`/`SO_RCVBUF` = 4 MiB (this disables autotuning on both sides) |
+| Buffers / windows | `SO_SNDBUF`/`SO_RCVBUF` = 4 MiB (the effective value is determined by `rmem_max`/`wmem_max`, which are read back per node netns into the manifest; the run is INVALID if they are below the request); `receive_window` = `stream_receive_window` = `send_window` = 4 MiB; `max_concurrent_uni_streams` = 1024 | `SO_SNDBUF`/`SO_RCVBUF` = 4 MiB (this disables autotuning on both sides) |
 | ECN | off | `net.ipv4.tcp_ecn=0` |
-| MTU | 1500 on all veths; quinn PMTUD off, `initial_mtu` = `min_mtu` = 1452, so the black-hole detector cannot drop to 1200 under loss | MSS derived from 1500 |
-| GSO / GRO | quinn default (on); recorded | kernel default; recorded |
+| MTU | 1500 on all veths; quinn PMTUD off, `initial_mtu` = `min_mtu` = 1472 (full 1500 B IP packets, review N1), so the black-hole detector cannot drop to 1200 under loss | MSS 1448 (1500 B IP packets) |
+| Offloads | quinn uses UDP GSO at the socket. TSO, GSO and GRO are **off on every veth** (`up.sh`), so the kernel segments in software and netem sees MTU-sized packets for both arms | same |
 | Pacing | **always on in quinn, cannot be disabled** | none (Cubic without fq); a known asymmetry, see THREATS #2 |
 
 The 4 MiB buffers exceed the BDP for the largest cell (200 ms × 20 Mbps = 500 KB) by 8×, so flow control should never bind. The harness logs whether it does, via quinn stats or `ss -ti`.
@@ -125,7 +125,7 @@ The same framing is used on every channel. A QUIC-multi uni stream carries exact
 | 4 | CHUNK | sent_ns u64, seq u32, pub_ns u64, hop u8, payload_len u32, payload |
 | 5 | HAVE | sent_ns u64, seq u32 |
 
-- `sent_ns` is the sender's `CLOCK_MONOTONIC` reading. All netns share one clock, so `recv_ns − sent_ns` is the exact one-way message latency. It is used for the control-path HoL metric (M7).
+- `sent_ns` is the sender's `CLOCK_MONOTONIC` reading. All netns share one clock, so `recv_ns − sent_ns` is the exact one-way message latency. It is used for the control-path HoL metric (M7). It is stamped by the application at **enqueue** time, identically for all arms, so M7 includes app-queue and transport send-buffer wait. That wait is part of the HoL construct being measured (review N2).
 - `hop` = 0 at the source, incremented on each re-serve. Used for the hop-amplification analysis (M5b).
 - Payload is filler (a seeded PRNG), not video. Only sizes matter.
 
@@ -134,7 +134,8 @@ The same framing is used on every channel. A QUIC-multi uni stream carries exact
 Parameters, identical across arms, live in the `[peer]` TOML section. Defaults are shown.
 
 - `k=4` neighbors. Neighbor assignment is computed **offline by the harness** with `p2ps_rendezvous::build_graph(n, k, k_src, seed)` and handed to each node. This guarantees identical graphs across arms. For each edge, the endpoint that joins later dials. (The online rendezvous is only needed for NAT/punching experiments.) The graph is a seeded greedy-fill random graph: nodes are visited in random order and each takes random eligible partners until it reaches degree k. The source is capped at `k_src=4`, links are bidirectional, and the graph is retried with seed+i until it is connected. The same seed gives the same graph in every arm.
-- **Buffer map:** sent every `bm_interval=250 ms`, plus a HAVE on each new chunk. The window is `W=10` chunks behind the newest seq seen.
+- **Buffer map:** sent every `bm_interval=250 ms`, plus a HAVE on each new chunk. It advertises the `2W` seqs ending at the newest held seq.
+- **Request window:** `[lo, min(newest_seen, lo+W−1)]` with `W=10`, where `lo = play_seq+1` after startup and `s0` before (review N4).
 - **Pull loop** (tick 50 ms): candidates are the missing seqs in `[play_pos, newest_seen]` held by ≥1 neighbor.
   - The scheduler orders the candidates and chooses a neighbor.
   - At most `max_inflight_per_neighbor=4` outstanding requests per neighbor. This cap sets how many chunks are concurrently in flight on one connection, the precondition for inter-chunk HoL. It is reported in the manifest and swept in a secondary sweep.
@@ -160,11 +161,11 @@ Notation: `pub(s)` = the source publish time (event `publish`); `rx_p(s)` = the 
 | M2 | In-order arrival ratio; reorder distance | Order peer p's first arrivals by `rx`. In-order ratio = the fraction of arrivals whose seq is greater than every earlier seq. Reorder distance of s = `max(seq seen before s) − s` when that is positive. Report the CDF. |
 | M3 | Startup delay | `t_start − t_join`. |
 | M4 | End-to-end latency | For each played seq s ∈ S_p: `play_p(s) − pub(s)`, where `play_p(s)` is when the playhead begins s. Report p50, p95 and p99 over all (p, s) in the run, and per-peer p95. |
-| M5 | Stalls | Count, total stall time, and stall ratio = stall time / (t_end − t_start) per peer. |
+| M5 | Stalls | Count, total stall time, and stall ratio = stall time / (t_last − t_start) per peer, where t_last = the end of playback of the last published chunk (run_end otherwise). Waiting for the nonexistent chunk after the end of the stream is not a stall. |
 | M5b | Hop amplification | `rx_p(s) − pub(s)` grouped by the `hop` of the copy received. For each hop count h, report the per-hop increment between QUIC-multi and TCP. |
-| M6 | Source upload bytes | Payload and control bytes sent by the source, against N. P2P vs the client–server baseline (every peer's only neighbor is the source; same transport). |
+| M6 | Source upload bytes (**not yet implemented**; M100) | Payload and control bytes sent by the source, against N. P2P vs the client–server baseline (every peer's only neighbor is the source; same transport). |
 | M7 | Control-path latency | `recv_ns − sent_ns` for BUFFERMAP and REQUEST. Isolates control-path HoL. |
-| M8 | Overhead | (control bytes + duplicate chunk payload bytes + framing) / unique payload bytes delivered. Measured at the application layer; transport header overhead (QUIC and TLS records) is reported separately from interface counters (`ip -s link`). |
+| M8 | Overhead | (control bytes received + duplicate chunk payload bytes) / unique payload bytes delivered, summed over peers. As implemented, chunk framing (6 B header + 25 B chunk header per chunk, < 0.03%) is omitted. Measured at the application layer; transport header overhead (QUIC and TLS records) is reported separately from interface counters (`ip -s link`). |
 | M9 | Connection setup | `handshake_ns` per connection (TCP: SYN to TLS finished; QUIC: Initial to handshake confirmed), also expressed in RTTs. Reported separately and never mixed into M1–M5. |
 | M10 | Hole-punch success | Per (NAT-pair class, transport): success = a direct connection established within 5 s of the punch instant. Otherwise relay. Report success / attempts, Wilson 95% CI, and relayed bytes / total bytes. |
 

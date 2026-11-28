@@ -78,3 +78,14 @@
 - Kernel 6.18.65. `sch_netem` and `sch_tbf` **autoload from inside an unprivileged user namespace**, so the whole testbed runs without sudo through `netlab/session.sh`. The module pre-check in `up.sh` was removed.
 - First check: 3 nodes, 20 ms / 2%. Ping RTT min 20.03 ms, avg 21.09 ms. Node netns sysctls read back cubic / ssai 0 / ecn 0 / rmem_max = wmem_max = 4 MiB. Teardown is clean.
 - **netem on this kernel takes a `seed`.** Shaping now happens per run inside the harness, not per sweep cell. Each qdisc's seed is `seed·1000 + 2·node + dir`, so the paired arms of a seed see identical per-qdisc loss PRNG streams. *Caveat:* the arms send different packet sequences, so the same PRNG stream means the same loss pattern by packet index, not the same packets. Pairing gets tighter but is not perfect. THREATS #5 has been updated.
+
+## 2026-11-27 (post-reboot): Non-blocking review items addressed (m75-pre)
+- **N1:** QUIC `initial_mtu` = `min_mtu` = 1472, giving full 1500 B packets like TCP. Previously 1452, a 1.4% higher packet count.
+- **N2, N4, N9:** DESIGN reconciled with the code: `sent_ns` is stamped at enqueue time, the request-window definition is written out, and offloads are off on veths (UDP GSO at the socket is still used).
+- **N3:** M7 is now BUFFERMAP + REQUEST only (HAVE dropped), matching DESIGN. The M5 denominator and M8 are documented as implemented. M6 is marked not implemented.
+- **N5:** M9 handshake is reported for the initiator side only.
+- **N6:** paired t-interval and Wilcoxon p are reported next to the bootstrap CI. Contrasts added: multi−tcp, single−tcp, multi−single (H3), multi−rr (priority), rr−single (pure multiplexing). The H3 25% rule is still to be computed in RESULTS.
+- **N7:** arm order rotates per seed.
+- **N8:** per-node CPU via `wait4` rusage. A node using > 1.5 cores on average makes the run INVALID.
+- **N10:** THREATS #18–21 added.
+- **B1 leftover (socket buffer readback):** closed by argument rather than getsockopt. The effective buffer is min(request, rmem/wmem_max), with the kernel doubling for bookkeeping. `rmem_max`/`wmem_max` are now read back per node netns, and the run is INVALID if they are below the request. That pins the effective size.

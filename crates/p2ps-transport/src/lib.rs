@@ -88,7 +88,8 @@ impl Default for TransportConfig {
             sock_buf: 4 << 20,
             quic_window: 4 << 20,
             max_uni_streams: 1024,
-            quic_initial_mtu: 1452,
+            // 1500 - 20 (IPv4) - 8 (UDP): full-size packets, like TCP (review N1).
+            quic_initial_mtu: 1472,
             idle_timeout_ms: 30_000,
         }
     }

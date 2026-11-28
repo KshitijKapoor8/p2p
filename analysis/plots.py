@@ -19,7 +19,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
-from metrics import bootstrap_ci, load_all  # noqa: E402
+from metrics import bootstrap_ci, load_all, paired_stats  # noqa: E402
 
 OUT = Path(__file__).parent / "out"
 ARMS = ["quic-multi", "quic-single", "quic-single-data", "quic-multi-rr", "tcp"]
@@ -83,6 +83,27 @@ def main() -> None:
             w = csv.DictWriter(f, fieldnames=list(summary[0]))
             w.writeheader()
             w.writerows(summary)
+
+    # Paired contrasts for H1/H3 (review N6): multi-tcp, single-tcp, multi-single, multi-rr.
+    contrasts = [("quic-multi", "tcp"), ("quic-single", "tcp"), ("quic-multi", "quic-single"),
+                 ("quic-multi", "quic-multi-rr"), ("quic-multi-rr", "quic-single")]
+    crow = []
+    print(f"\n{'cell':<26}{'contrast':<30}{'n':>3}  mean   boot95            t95               wilcoxon p")
+    for c in cells:
+        for a1, a2 in contrasts:
+            d = [x[a1].on_time - x[a2].on_time for (cc, _), x in by.items() if cc == c and a1 in x and a2 in x]
+            if not d:
+                continue
+            ps = paired_stats(d)
+            crow.append({"loss": c[0], "rtt": c[1], "burst": c[2], "contrast": f"{a1} - {a2}", **ps})
+            print(f"{str(c):<26}{a1 + ' - ' + a2:<30}{ps['n']:>3}  {ps['mean']:+.4f} "
+                  f"[{ps['boot_lo']:+.4f},{ps['boot_hi']:+.4f}] [{ps['t_lo']:+.4f},{ps['t_hi']:+.4f}] "
+                  f"{ps['wilcoxon_p']:.3g}")
+    if crow:
+        with (OUT / "contrasts.csv").open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(crow[0]))
+            w.writeheader()
+            w.writerows(crow)
 
     # Fig 1: on-time ratio vs loss, one line per arm, per (rtt, burst) panel.
     panels = sorted({(c[1], c[2]) for c in cells})
