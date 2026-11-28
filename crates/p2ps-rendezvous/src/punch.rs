@@ -366,7 +366,10 @@ async fn punch_via<T: PunchTransport>(
     let (mut dial_done, mut dial_error) = (false, None);
     let mut chosen: Option<(T::Conn, Kept, SocketAddr)> = None;
     loop {
-        if lower && dial_done {
+        if lower && dial_done && accepted.is_some() {
+            if now_ns() >= deadline_ns {
+                break; // too late to adopt it; closed after LOSER_GRACE below
+            }
             if let Some((c, addr)) = accepted.take() {
                 match c.send_ctrl(&hello(me, port)).await {
                     Ok(()) => chosen = Some((c, Kept::Accepted, addr)),
@@ -378,10 +381,20 @@ async fn punch_via<T: PunchTransport>(
                 break;
             }
         }
+        // The deadline is enforced on every completion, not only by `sleep`: tokio timers fire
+        // up to ~1 ms late, and a connection completing in that slop on one side only would
+        // make the two sides disagree (one punched, one giving up). Decisive with a zero
+        // timeout on loopback (JOURNAL 2026-11-27, NAT streaming runs).
+        let late = || now_ns() >= deadline_ns;
         tokio::select! {
             r = &mut dial, if !dial_done => {
                 dial_done = true;
                 match r {
+                    // Still in the slot: closed after LOSER_GRACE below.
+                    Ok(_) if late() => {
+                        dial_error = Some("connected after the deadline".into());
+                        break;
+                    }
                     Ok(c) => {
                         dialed_kept = Some(c);
                         break;
@@ -393,6 +406,10 @@ async fn punch_via<T: PunchTransport>(
                 if i.peer_id != remote_id || accepted.is_some() || !via.admits(i.addr) {
                     i.conn.close();
                     continue;
+                }
+                if late() {
+                    defer_close(Arc::new(i.conn));
+                    break;
                 }
                 mark(&first_ns);
                 if lower {
