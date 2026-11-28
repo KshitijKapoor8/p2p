@@ -488,3 +488,56 @@ The review found 6 BLOCKING and 16 non-blocking items. **Earlier entries are cor
   - (b) Implement HyStart++ (RFC 9406) in a custom quinn controller. That changes the QUIC stack under study and is a bigger effort.
   - (c) The BBR sensitivity sweep, which avoids the question for the BBR arms.
 - **Decision.** Keep the mini-sweep data as is (flagged as HyStart-asymmetric). Before the full core sweep, ask the user to apply (a), and run a paired 0%/2% check with HyStart on and off to measure the effect on M1 and tbf drops. (b) is future work. Record `tcp_cubic.hystart` in every manifest (harness change, queued for after the sweep).
+## 2026-11-28: NAT-enabled streaming runs implemented; smoke results and three findings
+- **What.** The architect decision above, implemented as specified. Frozen items are unchanged: `Transport`/`Conn`, `PunchPlan`, the proto wire format, the `Event` enum, and the signature and behaviour of `p2ps_peer::run<T>`.
+  - `client::establish_edges<T>`: one signaller and one endpoint per edge, attempt `(lo<<16)|hi` (`edge_attempt`), the later joiner initiates.
+  - `p2ps_peer::run_established` shares a private `event_loop` with `run<T>`. `run<T>` passes an empty relayed set.
+  - The harness gets `[nat]`, the `node_nat` path, a rendezvous process (`punch --role rendezvous`, now with `--relay-timeout-ms` and `--sock-buf`), the NAT preflight, the manifest `nat` section and the five NAT INVALID reasons. `RelayStats` gains `dropped_after_pair`.
+  - netlab gets `P2PS_RELAY=1`.
+- **Small decisions.**
+  - A netlab NAT run with empty `types` (all public) gets cell suffix `_nat_pub`. The spec named only `_natlo` and `_nat_<id><code>…`.
+  - A failed edge's line in `<node>.punch.jsonl` has `method: "setup-failed"` and the error. The manifest combines both sides' lines per edge, and `up_ns` is the later side's "usable" instant.
+  - The per-edge rendezvous wait is the rest of the setup phase, at least `punch_timeout + 1 s`. The signalling connect is retried for that long, because the rendezvous process may still be starting.
+  - `analysis/metrics.py` now loads only `p<i>.jsonl` as peer logs. Without this it would have read `p<i>.punch.jsonl` as a peer log.
+- **Bug 1 (rendezvous, latent since M10).** Register published the registration (`regs.insert` + notify) before it queued `Observed`. A waiting Connect from the other peer could then queue `PunchAt` ahead of `Observed`. The target's `register()` skips everything that is not `Observed`, so it dropped the PunchAt and timed out later in `punch_at`.
+  - It never showed in the punch matrix, where the target registers long before the initiator connects. With concurrent edge setup both sides register at once, and it hit about 1 in 4 loopback test runs.
+  - Fix: queue `Observed` first. Afterwards: 60/60 edge tests and 15/15 full rendezvous suites passed.
+- **Bug 2 (punch deadline).** Tokio timers fire up to about 1 ms late. A connection completing in that slop on one side only made the two sides disagree, one "punched" and one giving up. That is the documented tie-break edge, but with `punch_timeout_ms = 0` on loopback it hit almost every run (TCP 0-1 and QUIC-single 1-2 were lost in the first `nat-loopback` runs, kept in `results/natlo-prefix`).
+  - Fix: the deadline is now checked on every completion (dial, inbound, L's fallback). A completion at or after the deadline is a give-up, and the connection is closed after LOSER_GRACE.
+  - This makes "success within the timeout" strict. Punch-matrix successes were 80–200 ms against a 5 s deadline, so the H4 data are unaffected.
+- **Loopback** (`configs/nat-loopback.toml`, all 10 edges forced through the relay): quic-multi, quic-single and tcp each had 10/10 edges relayed, every edge up about 19.8 s before t0, on-time 1.0, 0 relay drops, and only the loopback INVALID reason. Wire relay bytes / app bytes received: QUIC 1.06, TCP 1.01.
+- **Netlab smoke** (`configs/nat-netlab-smoke.toml`, `P2PS_RELAY=1 P2PS_NAT="1:eim 2:edm 3:edm 4:eim-eif"`, 5 nodes, complete graph of 10 edges, 80 ms, 0% loss, 30 s, seed 1; raw data in this worktree's `results/nat-smoke/`). All three arms are **valid** (no INVALID reason) with on-time 1.0, and every arm got the same edge methods:
+
+  | pair | edges | method |
+  |---|---|---|
+  | none/eim, none/eim-eif, eim/eim-eif | 0-1, 0-4, 1-4 | punched (max over sides: QUIC 122 ms, TCP 241 ms) |
+  | edm/eim-eif | 2-4, 3-4 | punched (QUIC 162 ms, TCP 242 ms) |
+  | eim/edm, edm/edm | 1-2, 1-3, 2-3 | relayed, as H4 predicts |
+  | **none/edm** | **0-2, 0-3** | **relayed (not expected, see finding 1)** |
+
+  - The last edge was up about 13.7 s before t0. Punch give-up → usable relay: QUIC about 326 ms, TCP about 304 ms. There were 5 relay sessions per arm with 0 drops after pairing.
+  - **M10, primary** (receiver-side relayed / total app bytes, steady-state window): quic-multi 0.520, quic-single 0.513, tcp 0.514. **Secondary** (wire relay bytes / app bytes received, whole run): QUIC 0.520, TCP 0.497.
+- **Finding 1: the punch tie-break is order-dependent. A public (or full-cone) lower id cannot punch an EDM higher id.**
+  - The lower id L keeps its own dial. It adopts the connection it accepted only if that dial *fails* before the deadline.
+  - Toward an EDM peer, L's dial targets the mapping the rendezvous observed, which the EDM gateway drops silently (APDF). The dial does not fail. It stays pending until the deadline.
+  - Meanwhile the EDM side's dial from a fresh port reaches L and is accepted, but never adopted. Both sides time out, and the edge goes to the relay although a direct path exists.
+  - On TCP the EDM side's error is "TLS by deadline": its TCP connection reached L's listener, but L never ran the punch TLS role on it.
+  - In the H4 matrix, the EDM node always had the *lower* id in the pairs where this matters (eim-eif/edm and eim-adf/edm were nodes 5/3 and 6/3). So "eim-eif/edm is punchable" holds there only because of the id order. With the ids reversed it would have been relayed.
+  - **Not changed here.** It is a punch-protocol change, and it changes H4 semantics, so it goes to the architect. Candidate fix: L adopts an accepted connection after a short grace if its dial is still pending. This needs an H4 matrix rerun with both id orders.
+  - Until then, NAT runs relay more edges than the NAT types need (here 5/10 instead of 3/10), equally in every arm.
+- **Finding 2: pre-join control messages inflate M7 in NAT runs.**
+  - Links exist before either end joins, so an earlier joiner's BUFFERMAP/HAVE to a not-yet-joined neighbor waits in the transport until that neighbor joins and starts reading. In flat runs no such link exists yet.
+  - In the smoke these are 63 of 3140 M7 samples (2%), with latencies up to 2.5 s. They dominate the tail.
+
+    | arm | M7 p99, all samples | M7 p99, excluding `sent_ns < receiver join` |
+    |---|---|---|
+    | quic-multi | 771 ms | 149 ms |
+    | quic-single | 842 ms | 575 ms |
+    | tcp | 790 ms | 502 ms |
+
+  - Paired arms are affected alike, but the artifact masks most of the arm difference in the M7 tail. **M7 from NAT runs must exclude `ctrl_rx` with `sent_ns` before the receiver's join** (analysis), or the peer must defer the non-initiator's link activation. This is an architect / methodology decision. Not done here.
+- **Flat regression.** `configs/smoke-loopback.toml`, seed 1, all three arms, run with the base build (74e3f7f, built separately) and with this branch.
+  - Identical: on-time (1.0), INVALID reasons, graph, join offsets, end − t0, dial lists, chunk sizes, `conn_up` counts (42 direct), and `bytes.relayed` = 0 everywhere. There is no `nat` section in the manifest.
+  - The new spec fields are inert in flat runs (`rdv: null`, `edges: []`).
+  - Only `conn_down` counts differ (1–5). All of them fall within 4 ms after `end_ns`: teardown races between nodes closing, present in the base build too.
+- **Preflight.** A session whose gateways do not match the config (`2:eim` against `2 = "edm"`), or one without `P2PS_RELAY=1`, aborts before writing anything (0 paths created).
