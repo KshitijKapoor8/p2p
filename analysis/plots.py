@@ -1,0 +1,124 @@
+"""Regenerate every figure + summary table from raw results.
+
+Usage: uv run --project analysis analysis/plots.py [results_root] [--slack S] [--include-invalid]
+Reads only JSONL + manifest.json. Writes analysis/out/.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).parent))
+from metrics import bootstrap_ci, load_all  # noqa: E402
+
+OUT = Path(__file__).parent / "out"
+ARMS = ["quic-multi", "quic-single", "quic-single-data", "quic-multi-rr", "tcp"]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("root", nargs="?", default="results")
+    ap.add_argument("--slack", type=float, default=0.0)
+    ap.add_argument("--include-invalid", action="store_true",
+                    help="include INVALID runs (e.g. loopback sanity runs)")
+    a = ap.parse_args()
+    root = Path(a.root)
+    runs = load_all(root, a.slack)
+    if not runs:
+        sys.exit(f"no runs under {root}")
+    OUT.mkdir(exist_ok=True)
+
+    # Per-run summary table (all runs, validity flagged).
+    rows = []
+    for r in runs:
+        rows.append({
+            "dir": str(r.dir.relative_to(root)), "transport": r.transport, "seed": r.seed,
+            "loss": r.loss, "rtt": r.rtt, "burst": r.burst,
+            "on_time": r.on_time, "e2e_p50": r.pct("e2e_s", 50), "e2e_p95": r.pct("e2e_s", 95),
+            "e2e_p99": r.pct("e2e_s", 99), "startup_s": r.startup, "stall_ratio": r.stall_ratio,
+            "ctrl_lat_p95_ms": 1000 * r.pct("ctrl_lat_s", 95),
+            "handshake_p50_ms": 1000 * r.pct("handshake_s", 50),
+            "overhead": r.overhead, "cpu_peak": r.cpu_peak, "invalid": "; ".join(r.invalid),
+        })
+    with (OUT / "runs.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+    use = [r for r in runs if a.include_invalid or not r.invalid]
+    print(f"{len(runs)} runs, {len(use)} used ({len(runs) - len(use)} INVALID excluded)")
+
+    # Cell summary: mean + 95% bootstrap CI of on-time ratio, plus paired diffs vs TCP.
+    by = defaultdict(dict)  # (cell, seed) -> transport -> run
+    for r in use:
+        by[(r.cell, r.seed)][r.transport] = r
+    cells = sorted({r.cell for r in use})
+    arms = [t for t in ARMS if any(r.transport == t for r in use)]
+    summary = []
+    print(f"\n{'cell':<26}{'arm':<18}{'n':>3}  on-time mean [95% CI]        paired diff vs tcp [95% CI]")
+    for c in cells:
+        for t in arms:
+            v = [x[t].on_time for (cc, _), x in by.items() if cc == c and t in x]
+            m, lo, hi = bootstrap_ci(v)
+            d = [x[t].on_time - x["tcp"].on_time for (cc, _), x in by.items()
+                 if cc == c and t in x and "tcp" in x]
+            dm, dlo, dhi = bootstrap_ci(d) if t != "tcp" else (np.nan,) * 3
+            summary.append({"loss": c[0], "rtt": c[1], "burst": c[2], "arm": t, "n": len(v),
+                            "on_time": m, "lo": lo, "hi": hi, "diff_vs_tcp": dm,
+                            "diff_lo": dlo, "diff_hi": dhi})
+            ds = f"{dm:+.4f} [{dlo:+.4f}, {dhi:+.4f}]" if t != "tcp" else "-"
+            print(f"{str(c):<26}{t:<18}{len(v):>3}  {m:.4f} [{lo:.4f}, {hi:.4f}]   {ds}")
+    if summary:
+        with (OUT / "summary.csv").open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(summary[0]))
+            w.writeheader()
+            w.writerows(summary)
+
+    # Fig 1: on-time ratio vs loss, one line per arm, per (rtt, burst) panel.
+    panels = sorted({(c[1], c[2]) for c in cells})
+    fig, axes = plt.subplots(1, len(panels), figsize=(4.5 * len(panels), 3.6), squeeze=False)
+    for ax, (rtt, burst) in zip(axes[0], panels):
+        for t in arms:
+            pts = sorted((s["loss"], s["on_time"], s["lo"], s["hi"]) for s in summary
+                         if s["arm"] == t and s["rtt"] == rtt and s["burst"] == burst)
+            if not pts:
+                continue
+            x, y, lo, hi = map(np.array, zip(*pts))
+            ax.errorbar(x, y, yerr=[y - lo, hi - y], marker="o", capsize=3, label=t)
+        ax.set_title(f"RTT {rtt} ms, {burst} loss")
+        ax.set_xlabel("path loss (%)")
+        ax.set_ylabel(f"on-time ratio (slack {a.slack:g} s)")
+        ax.set_ylim(-0.02, 1.02)
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(OUT / "on_time_vs_loss.png", dpi=150)
+
+    # Fig 2: per-peer arrival latency (rx - pub) CDF per arm (all runs pooled).
+    fig, ax = plt.subplots(figsize=(5, 3.6))
+    for t in arms:
+        v = np.sort([x for r in use if r.transport == t for p in r.peers
+                     for xs in p.hop_delay.values() for x in xs])
+        if len(v):
+            ax.plot(v, np.arange(1, len(v) + 1) / len(v), label=t)
+    ax.set_xlabel("chunk arrival latency rx − pub (s)")
+    ax.set_ylabel("CDF")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(OUT / "arrival_latency_cdf.png", dpi=150)
+    print(f"\nwrote {OUT}/runs.csv, summary.csv, on_time_vs_loss.png, arrival_latency_cdf.png")
+
+
+if __name__ == "__main__":
+    main()

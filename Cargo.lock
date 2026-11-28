@@ -461,6 +461,7 @@ dependencies = [
  "p2ps-metrics",
  "p2ps-proto",
  "p2ps-sched",
+ "p2ps-source",
  "p2ps-transport",
  "rand 0.8.8",
  "rand_chacha",

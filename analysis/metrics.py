@@ -1,0 +1,200 @@
+"""Compute DESIGN §8 metrics from raw run directories (JSONL + manifest.json only)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+NS = 1_000_000_000
+WARMUP_S = 5.0
+
+
+@dataclass
+class PeerMetrics:
+    node: str
+    on_time: float  # M1
+    n_counted: int
+    in_order: float  # M2
+    reorder_dist: list[int]
+    startup_s: float | None  # M3
+    e2e_s: list[float]  # M4 samples
+    stalls: int  # M5
+    stall_s: float
+    stall_ratio: float
+    hop_delay: dict[int, list[float]]  # M5b: hop -> [rx - pub] seconds
+    ctrl_lat_s: list[float]  # M7
+    ctrl_bytes: int
+    data_bytes_unique: int
+    dup_bytes: int
+    handshake_s: list[float]  # M9
+
+
+@dataclass
+class RunMetrics:
+    dir: Path
+    transport: str
+    seed: int
+    loss: float
+    rtt: int
+    burst: str
+    invalid: list[str]
+    cpu_peak: float
+    peers: list[PeerMetrics] = field(default_factory=list)
+
+    @property
+    def on_time(self) -> float:
+        return float(np.mean([p.on_time for p in self.peers])) if self.peers else float("nan")
+
+    def pct(self, attr: str, q: float) -> float:
+        v = [x for p in self.peers for x in getattr(p, attr)]
+        return float(np.percentile(v, q)) if v else float("nan")
+
+    @property
+    def stall_ratio(self) -> float:
+        return float(np.mean([p.stall_ratio for p in self.peers])) if self.peers else float("nan")
+
+    @property
+    def startup(self) -> float:
+        v = [p.startup_s for p in self.peers if p.startup_s is not None]
+        return float(np.mean(v)) if v else float("nan")
+
+    @property
+    def overhead(self) -> float:
+        u = sum(p.data_bytes_unique for p in self.peers)
+        return (sum(p.ctrl_bytes + p.dup_bytes for p in self.peers) / u) if u else float("nan")
+
+    @property
+    def cell(self) -> tuple:
+        return (self.loss, self.rtt, self.burst)
+
+
+def load_events(p: Path) -> list[dict]:
+    with p.open() as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack_s: float) -> PeerMetrics:
+    D = cfg["chunk_ms"] * 1_000_000
+    delta = cfg["peer"]["delta_ms"] * 1_000_000
+    pub = lambda s: t0 + (s + 1) * D  # noqa: E731
+    join = next(e["t"] for e in evs if e["ev"] == "join")
+    run_end = next((e["t"] for e in evs if e["ev"] == "run_end"), end)
+
+    rx: dict[int, int] = {}
+    order: list[int] = []
+    hop_delay: dict[int, list[float]] = {}
+    ctrl_lat, hs = [], []
+    dup_bytes = uniq = 0
+    play: dict[int, int] = {}
+    stall_open = None
+    stalls, stall_ns = 0, 0
+    play_start = None
+    for e in evs:
+        ev = e["ev"]
+        if ev == "chunk_rx":
+            if e["dup"]:
+                dup_bytes += e["size"]
+                continue
+            s = e["seq"]
+            if s not in rx:
+                rx[s] = e["t"]
+                order.append(s)
+                uniq += e["size"]
+                hop_delay.setdefault(e["hop"], []).append((e["t"] - e["pub_ns"]) / NS)
+        elif ev == "ctrl_rx" and e["type"] in ("request", "buffermap", "have"):
+            ctrl_lat.append((e["t"] - e["sent_ns"]) / NS)
+        elif ev == "conn_up":
+            hs.append(e["handshake_ns"] / NS)
+        elif ev == "play_start":
+            play_start = e["t"]
+        elif ev == "play":
+            play.setdefault(e["seq"], e["t"])
+        elif ev == "stall_start":
+            stalls += 1
+            stall_open = e["t"]
+        elif ev == "stall_end" and stall_open is not None:
+            stall_ns += e["t"] - stall_open
+            stall_open = None
+    if stall_open is not None:
+        stall_ns += run_end - stall_open
+
+    # S_p: seqs with pub(s) >= join + warmup and pub(s) <= end - Δ, and published at all.
+    n_chunks = cfg["stream_s"] * 1000 // cfg["chunk_ms"]
+    counted = [s for s in range(n_chunks) if pub(s) >= join + WARMUP_S * NS and pub(s) <= end - delta]
+    deadline_slack = delta + int(slack_s * NS)
+    ok = sum(1 for s in counted if s in rx and rx[s] <= pub(s) + deadline_slack)
+
+    mx, inord, dist = -1, 0, []
+    for s in order:
+        if s > mx:
+            inord += 1
+            mx = s
+        else:
+            dist.append(mx - s)
+
+    ctrl_bytes = 0
+    last_bytes: dict[int, dict] = {}
+    for e in evs:
+        if e["ev"] == "bytes":
+            last_bytes[e["neighbor"]] = e
+    ctrl_bytes = sum(b["ctrl_rx"] for b in last_bytes.values())
+
+    e2e = [(play[s] - pub(s)) / NS for s in counted if s in play]
+    played_for = (run_end - play_start) if play_start else 0
+    return PeerMetrics(
+        node=node,
+        on_time=ok / len(counted) if counted else float("nan"),
+        n_counted=len(counted),
+        in_order=inord / len(order) if order else float("nan"),
+        reorder_dist=dist,
+        startup_s=(play_start - join) / NS if play_start else None,
+        e2e_s=e2e,
+        stalls=stalls,
+        stall_s=stall_ns / NS,
+        stall_ratio=stall_ns / played_for if played_for else float("nan"),
+        hop_delay=hop_delay,
+        ctrl_lat_s=ctrl_lat,
+        ctrl_bytes=ctrl_bytes,
+        data_bytes_unique=uniq,
+        dup_bytes=dup_bytes,
+        handshake_s=hs,
+    )
+
+
+def load_run(d: Path, slack_s: float = 0.0) -> RunMetrics:
+    m = json.loads((d / "manifest.json").read_text())
+    cfg = m["config"]
+    r = RunMetrics(
+        dir=d,
+        transport=cfg["transport"],
+        seed=cfg["seed"],
+        loss=cfg["net"]["loss_pct"],
+        rtt=cfg["net"]["rtt_ms"],
+        burst=cfg["net"]["burst"],
+        invalid=list(m["invalid_reasons"]),
+        cpu_peak=m["cpu"]["peak"],
+    )
+    for f in sorted(d.glob("p*.jsonl")):
+        evs = load_events(f)
+        if not any(e["ev"] == "run_end" for e in evs):
+            r.invalid.append(f"{f.stem}: no run_end")
+        r.peers.append(peer_metrics(evs, f.stem, cfg, m["t0_ns"], m["end_ns"], slack_s))
+    if len(r.peers) != cfg["n_peers"]:
+        r.invalid.append(f"expected {cfg['n_peers']} peer logs, found {len(r.peers)}")
+    return r
+
+
+def load_all(root: Path, slack_s: float = 0.0) -> list[RunMetrics]:
+    return [load_run(p.parent, slack_s) for p in sorted(root.rglob("manifest.json"))]
+
+
+def bootstrap_ci(x, n=10_000, seed=0, alpha=0.05) -> tuple[float, float, float]:
+    x = np.asarray([v for v in x if not np.isnan(v)], dtype=float)
+    if len(x) == 0:
+        return (float("nan"),) * 3
+    rng = np.random.default_rng(seed)
+    means = rng.choice(x, size=(n, len(x)), replace=True).mean(axis=1)
+    return float(x.mean()), float(np.quantile(means, alpha / 2)), float(np.quantile(means, 1 - alpha / 2))

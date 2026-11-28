@@ -1,1 +1,204 @@
-fn main() {}
+//! p2ps-harness: orchestrates runs (`run`, `sweep`) and runs single nodes (`node`).
+//!
+//! The only place outside p2ps-transport allowed to look at the transport kind (dispatch).
+
+mod config;
+mod manifest;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use config::{NodeSpec, RunConfig};
+use p2ps_metrics::{now_ns, Event, EventLog};
+use p2ps_transport::quic::QuicTransport;
+use p2ps_transport::tcp::TcpTransport;
+use p2ps_transport::{TlsMaterial, TransportKind};
+use rand::{Rng, SeedableRng};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(about = "p2ps experiment harness")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run one experiment from a TOML config.
+    Run {
+        config: PathBuf,
+        #[arg(long, default_value = "results")]
+        out: PathBuf,
+        /// Override transport (for sweeps / quick checks).
+        #[arg(long)]
+        transport: Option<String>,
+        #[arg(long)]
+        seed: Option<u64>,
+    },
+    /// Run every cell x seed of a sweep TOML.
+    Sweep {
+        config: PathBuf,
+        #[arg(long, default_value = "results")]
+        out: PathBuf,
+    },
+    /// Internal: run a single node from its JSON spec.
+    Node { spec: PathBuf },
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Run {
+            config,
+            out,
+            transport,
+            seed,
+        } => {
+            let mut rc = RunConfig::load(&config)?;
+            if let Some(t) = transport {
+                rc.transport = t;
+            }
+            if let Some(s) = seed {
+                rc.seed = s;
+            }
+            let dir = run(&rc, &config, &out)?;
+            println!("{}", dir.display());
+            Ok(())
+        }
+        Cmd::Sweep { config, out } => {
+            config::sweep(&config, &out, |rc, src, out| run(rc, src, out).map(|_| ()))
+        }
+        Cmd::Node { spec } => node_main(&spec),
+    }
+}
+
+fn node_main(spec: &Path) -> Result<()> {
+    let s: NodeSpec = serde_json::from_slice(&std::fs::read(spec)?)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let log = Arc::new(EventLog::create(&s.log_path, &s.name)?);
+        log.emit(Event::RunStart {
+            role: format!("{:?}", s.role()),
+            peer_id: s.id,
+            transport: s.transport.clone(),
+            config_hash: s.config_hash.clone(),
+        });
+        let tls = TlsMaterial::load(&s.tls_dir)?;
+        let tcfg = s.transport_config()?;
+        let ncfg = s.node_config();
+        // Dispatch on transport kind: the ONLY place the arm is chosen.
+        match tcfg.kind {
+            TransportKind::Tcp => {
+                p2ps_peer::bind_and_run::<TcpTransport>(ncfg, s.addr, tcfg, tls, log).await
+            }
+            _ => p2ps_peer::bind_and_run::<QuicTransport>(ncfg, s.addr, tcfg, tls, log).await,
+        }
+    })
+}
+
+/// Execute one run; returns its results directory.
+fn run(rc: &RunConfig, config_path: &Path, out: &Path) -> Result<PathBuf> {
+    rc.validate()?;
+    let dir = out.join(&rc.name).join(rc.cell_id());
+    if dir.exists() {
+        bail!(
+            "{} exists; refusing to overwrite raw results",
+            dir.display()
+        );
+    }
+    std::fs::create_dir_all(&dir)?;
+    let dir = dir.canonicalize()?;
+    TlsMaterial::generate()?.save(&dir)?;
+
+    let n = rc.n_peers + 1;
+    let graph = p2ps_rendezvous::build_graph(n, rc.k, rc.k_src, rc.seed);
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rc.seed ^ 0x101e_0001);
+    let base = now_ns() + 2_000_000_000; // time for processes to start
+    let t0 = base;
+    let mut join = vec![base; n];
+    for j in join.iter_mut().skip(1) {
+        *j = base + 1_000_000_000 + rng.gen_range(0..=rc.join_spread_ms) * 1_000_000;
+    }
+    let n_chunks = (rc.stream_s * 1000 / rc.chunk_ms) as u32;
+    let end = t0 + rc.stream_s * 1_000_000_000 + (rc.peer.delta_ms + 3000) * 1_000_000;
+    let sizes = p2ps_source::synthetic_sizes(&p2ps_source::TraceConfig {
+        bitrate_bps: rc.bitrate_bps,
+        chunk_ms: rc.chunk_ms,
+        cov: rc.cov,
+        n_chunks,
+        seed: rc.seed,
+    });
+    let config_hash = manifest::sha256_file(config_path)?;
+
+    let mut specs = Vec::new();
+    for id in 0..n {
+        // Later joiner dials earlier one (ties: higher id dials).
+        let dial = graph.adj[id]
+            .iter()
+            .filter(|&&j| join[j] < join[id] || (join[j] == join[id] && j < id))
+            .map(|&j| (j as u32, rc.addr(j)))
+            .collect();
+        let spec = NodeSpec::new(
+            rc,
+            id,
+            config_hash.clone(),
+            &dir,
+            t0,
+            join[id],
+            end,
+            dial,
+            if id == 0 { sizes.clone() } else { vec![] },
+        );
+        let p = dir.join(format!("{}.spec.json", spec.name));
+        std::fs::write(&p, serde_json::to_vec_pretty(&spec)?)?;
+        specs.push((spec, p));
+    }
+
+    let exe = std::env::current_exe()?;
+    let cpu = manifest::CpuSampler::start();
+    let mut children = Vec::new();
+    for (spec, p) in &specs {
+        let mut cmd = match rc.net.netns_for(spec.id as usize) {
+            Some(ns) => {
+                let mut c = Command::new("ip");
+                c.args(["netns", "exec", &ns]).arg(&exe);
+                c
+            }
+            None => Command::new(&exe),
+        };
+        cmd.arg("node").arg(p);
+        cmd.stdout(std::fs::File::create(
+            dir.join(format!("{}.stdout", spec.name)),
+        )?);
+        cmd.stderr(std::fs::File::create(
+            dir.join(format!("{}.stderr", spec.name)),
+        )?);
+        children.push((spec.name.clone(), cmd.spawn().context("spawn node")?));
+    }
+    let mut exits = Vec::new();
+    for (name, mut c) in children {
+        let st = c.wait()?;
+        exits.push((name, st.code().unwrap_or(-1)));
+    }
+    let cpu = cpu.stop();
+    let m = manifest::Manifest::build(
+        rc,
+        config_path,
+        &config_hash,
+        t0,
+        end,
+        &join,
+        &graph,
+        cpu,
+        exits,
+    )?;
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&m)?)?;
+    if !m.invalid_reasons.is_empty() {
+        eprintln!("INVALID run {}: {:?}", dir.display(), m.invalid_reasons);
+    }
+    Ok(dir)
+}

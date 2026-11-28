@@ -18,7 +18,11 @@ impl Transport for QuicTransport {
     async fn bind(_addr: SocketAddr, _cfg: TransportConfig, _tls: TlsMaterial) -> io::Result<Self> {
         todo!()
     }
-    async fn connect(&self, _remote: SocketAddr, _punch: Option<PunchPlan>) -> io::Result<QuicConn> {
+    async fn connect(
+        &self,
+        _remote: SocketAddr,
+        _punch: Option<PunchPlan>,
+    ) -> io::Result<QuicConn> {
         todo!()
     }
     async fn accept(&self) -> io::Result<(QuicConn, SocketAddr)> {

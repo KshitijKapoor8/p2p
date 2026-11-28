@@ -8,6 +8,7 @@ license.workspace = true
 p2ps-proto.workspace = true
 p2ps-transport.workspace = true
 p2ps-sched.workspace = true
+p2ps-source.workspace = true
 p2ps-metrics.workspace = true
 bytes.workspace = true
 tokio.workspace = true

@@ -1,0 +1,8 @@
+# Budget mini-sweep (exploratory, PLAN M100): 3 arms x loss {0,2,5}% x RTT 80 ms x random x 5 seeds.
+base = "configs/base-netlab.toml"
+name = "mini"
+transports = ["quic-multi", "quic-single", "tcp"]
+loss_pct = [0.0, 2.0, 5.0]
+rtt_ms = [80]
+burst = ["random"]
+seeds = [1, 2, 3, 4, 5]

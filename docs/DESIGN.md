@@ -132,7 +132,7 @@ The same framing is used on every channel. A QUIC-multi uni stream carries exact
 
 Parameters, identical across arms, live in the `[peer]` TOML section. Defaults are shown.
 
-- `k=4` neighbors. Neighbor assignment is computed **offline by the harness** with `p2ps_rendezvous::build_graph(n, k, k_src, seed)` and handed to each node. This guarantees identical graphs across arms. For each edge, the endpoint that joins later dials. (The online rendezvous is only needed for NAT/punching experiments.) The graph is a seeded random graph where each peer gets `min(k, joined)` neighbors among peers already joined plus the source, with the source capped at `k_src=4` and links bidirectional. The same seed gives the same graph in every arm.
+- `k=4` neighbors. Neighbor assignment is computed **offline by the harness** with `p2ps_rendezvous::build_graph(n, k, k_src, seed)` and handed to each node. This guarantees identical graphs across arms. For each edge, the endpoint that joins later dials. (The online rendezvous is only needed for NAT/punching experiments.) The graph is a seeded greedy-fill random graph: nodes are visited in random order and each takes random eligible partners until it reaches degree k. The source is capped at `k_src=4`, links are bidirectional, and the graph is retried with seed+i until it is connected. The same seed gives the same graph in every arm.
 - **Buffer map:** sent every `bm_interval=250 ms`, plus a HAVE on each new chunk. The window is `W=10` chunks behind the newest seq seen.
 - **Pull loop** (tick 50 ms): candidates are the missing seqs in `[play_pos, newest_seen]` held by ≥1 neighbor.
   - The scheduler orders the candidates and chooses a neighbor.

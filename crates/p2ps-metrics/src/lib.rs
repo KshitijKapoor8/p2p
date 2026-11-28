@@ -117,7 +117,10 @@ impl EventLog {
             std::fs::create_dir_all(p)?;
         }
         let f = File::create(path)?;
-        Ok(Self::from_writer(Box::new(BufWriter::with_capacity(1 << 16, f)), node))
+        Ok(Self::from_writer(
+            Box::new(BufWriter::with_capacity(1 << 16, f)),
+            node,
+        ))
     }
     pub fn from_writer(w: Box<dyn Write + Send>, node: &str) -> Self {
         Self {
@@ -204,8 +207,10 @@ mod tests {
         );
         log.emit_at(44, Event::RunEnd);
         let s = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<serde_json::Value> =
-            s.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let lines: Vec<serde_json::Value> = s
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(lines[0]["ev"], "chunk_rx");
         assert_eq!(lines[0]["t"], 42);
         assert_eq!(lines[0]["node"], "p3");

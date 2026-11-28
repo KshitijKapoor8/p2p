@@ -1,0 +1,38 @@
+# Sanity smoke run on loopback (no netem). Valid only as the 0-loss sanity check (DESIGN §8 / PLAN M75).
+name = "smoke-loopback"
+transport = "quic-multi"
+seed = 1
+n_peers = 10
+k = 4
+k_src = 4
+stream_s = 30
+chunk_ms = 1000
+bitrate_bps = 1200000
+cov = 0.25
+join_spread_ms = 2000
+
+[peer]
+delta_ms = 6000
+window = 10
+bm_interval_ms = 250
+tick_ms = 50
+max_inflight = 4
+req_timeout_ms = 3000
+startup_chunks = 2
+start_lag = 2
+sched = "hybrid"
+urgent = 3
+
+[transport_params]
+cc = "cubic"
+sock_buf = 4194304
+quic_window = 4194304
+
+[net]
+mode = "loopback"
+rtt_ms = 0
+loss_pct = 0.0
+burst = "random"
+up_mbps = 0.0
+down_mbps = 0.0
+src_up_mbps = 0.0
