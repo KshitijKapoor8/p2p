@@ -10,15 +10,16 @@ use crate::relay::{parse_token, Token};
 use crate::signal::{read_signal, write_signal, Signal};
 use p2ps_metrics::{Event, EventLog};
 use p2ps_transport::{Conn, PunchPlan, TlsMaterial, Transport, TransportConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 /// Long-lived JSON-lines connection to the rendezvous.
 pub struct Signaller {
@@ -392,9 +393,143 @@ pub async fn peer_attempt<T: PunchTransport>(
     })
 }
 
+/// Attempt id of the overlay edge {a, b} in a NAT run: `(lo << 16) | hi`. Symmetric, and unique
+/// per edge for ids below 2^16, so concurrent edges of one node never share an attempt.
+pub fn edge_attempt(a: u32, b: u32) -> u32 {
+    let (lo, hi) = (a.min(b), a.max(b));
+    debug_assert!(hi < 1 << 16, "peer ids must fit in 16 bits");
+    (lo << 16) | hi
+}
+
+/// One overlay edge to set up before the stream starts (NAT runs, DESIGN §7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeSpec {
+    /// The remote peer id.
+    pub peer: u32,
+    /// We ask the rendezvous to connect us (the later joiner of the edge); the other side waits.
+    pub initiator: bool,
+    /// [`edge_attempt`] of the edge.
+    pub attempt: u32,
+    /// "mytype/remotetype" ("none" for a public node).
+    pub nat_pair: String,
+}
+
+/// An established overlay edge. Keep `transport` alive as long as `conn` is used.
+pub struct Established<T: Transport> {
+    pub peer: u32,
+    pub conn: T::Conn,
+    /// The connection runs through the rendezvous's relay.
+    pub relayed: bool,
+    pub report: AttemptReport,
+    pub transport: Arc<T>,
+}
+
+/// Retry the signalling connect until `wait` passes (the rendezvous process may still be
+/// starting).
+async fn connect_signaller(json: SocketAddr, wait: Duration) -> io::Result<Signaller> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match Signaller::connect(json).await {
+            Ok(s) => return Ok(s),
+            Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// Set up every edge in `edges` concurrently: each gets its own signalling connection and its
+/// own endpoint bound to `(bind_ip, 0)` (a fresh NAT mapping), then a coordinated punch with
+/// relay fallback ([`peer_attempt`] with `relay = true`). Results are in `edges` order; an edge
+/// whose punch and relay both failed is an `Err`.
+#[allow(clippy::too_many_arguments)]
+pub async fn establish_edges<T: PunchTransport>(
+    json: SocketAddr,
+    data: SocketAddr,
+    me: u32,
+    bind_ip: IpAddr,
+    edges: &[EdgeSpec],
+    tcfg: TransportConfig,
+    tls: TlsMaterial,
+    log: Arc<EventLog>,
+    wait: Duration,
+) -> Vec<io::Result<Established<T>>> {
+    let mut set = JoinSet::new();
+    for (i, e) in edges.iter().enumerate() {
+        let spec = AttemptSpec {
+            me,
+            target: e.initiator.then_some(e.peer),
+            attempt: e.attempt,
+            bind: SocketAddr::new(bind_ip, 0),
+            rdv_data: data,
+            nat_pair: e.nat_pair.clone(),
+            wait,
+            relay: true,
+        };
+        let (tcfg, tls, log, peer) = (tcfg.clone(), tls.clone(), log.clone(), e.peer);
+        set.spawn(async move {
+            let r = async {
+                let mut sig = connect_signaller(json, wait).await?;
+                let a = peer_attempt::<T>(&mut sig, &spec, tcfg, tls, &log).await?;
+                established(peer, a)
+            }
+            .await;
+            (i, r)
+        });
+    }
+    let mut out: Vec<Option<io::Result<Established<T>>>> = edges.iter().map(|_| None).collect();
+    while let Some(j) = set.join_next().await {
+        match j {
+            Ok((i, r)) => out[i] = Some(r),
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
+    }
+    out.into_iter()
+        .map(|r| r.expect("every edge joined"))
+        .collect()
+}
+
+fn established<T: Transport>(peer: u32, a: Attempt<T>) -> io::Result<Established<T>> {
+    let r = &a.report;
+    if r.remote != peer {
+        return Err(io::Error::other(format!(
+            "edge to {peer}: rendezvous paired us with {}",
+            r.remote
+        )));
+    }
+    let Some(conn) = a.conn else {
+        return Err(io::Error::other(format!(
+            "edge to {peer}: {} (punch: {}; relay: {})",
+            r.method,
+            r.error.as_deref().unwrap_or("-"),
+            r.relay_error.as_deref().unwrap_or("-"),
+        )));
+    };
+    Ok(Established {
+        peer,
+        conn,
+        relayed: r.relay_ok == Some(true),
+        report: a.report,
+        transport: a.transport,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_attempt_is_symmetric_and_unique() {
+        assert_eq!(edge_attempt(1, 3), edge_attempt(3, 1));
+        assert_eq!(edge_attempt(0, 4), 4);
+        assert_eq!(edge_attempt(2, 1), (1 << 16) | 2);
+        let mut seen = std::collections::HashSet::new();
+        for a in 0..20 {
+            for b in a + 1..20 {
+                assert_eq!(edge_attempt(a, b), edge_attempt(b, a));
+                assert!(seen.insert(edge_attempt(a, b)), "collision {a}-{b}");
+            }
+        }
+    }
 
     #[test]
     fn relay_elapsed_counts_from_punch_deadline() {

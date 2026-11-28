@@ -105,6 +105,9 @@ pub struct RelayStats {
     /// UDP datagrams not forwarded (buffer full, third address, send error).
     pub dropped_dgrams: u64,
     pub dropped_bytes: u64,
+    /// Of `dropped_dgrams`, those dropped after both sides were pinned (a relayed connection
+    /// lost them: INVALID for streaming runs, DESIGN §8).
+    pub dropped_after_pair: u64,
     /// Relay framing consumed by the relay (TCP tokens); not part of `relayed_bytes`.
     pub framing_bytes: u64,
     /// "idle" | "closed" | "stopped" | "unpaired".
@@ -117,6 +120,15 @@ impl RelayStats {
         self.duration_ns = self.end_ns.saturating_sub(self.start_ns);
         self.relayed_bytes = self.first_bytes + self.second_bytes;
         self.end = end;
+    }
+
+    /// Count one datagram of `n` bytes that was not forwarded.
+    fn drop_dgram(&mut self, n: usize) {
+        self.dropped_dgrams += 1;
+        self.dropped_bytes += n as u64;
+        if self.paired_ns.is_some() {
+            self.dropped_after_pair += 1;
+        }
     }
 }
 
@@ -234,8 +246,7 @@ pub async fn udp_session(
         match pins.route(from) {
             Route::Buffer if pending.len() < MAX_BUFFERED => pending.push(d.to_vec()),
             Route::Buffer | Route::Drop => {
-                st.dropped_dgrams += 1;
-                st.dropped_bytes += n as u64;
+                st.drop_dgram(n);
             }
             Route::Paired { to } => {
                 st.paired_ns = Some(p2ps_metrics::now_ns());
@@ -262,8 +273,7 @@ async fn forward(
     p: &RelayParams,
 ) {
     if sock.send_to(d, to).await.is_err() {
-        st.dropped_dgrams += 1;
-        st.dropped_bytes += d.len() as u64;
+        st.drop_dgram(d.len());
         return;
     }
     tap(p, d);
@@ -420,6 +430,24 @@ mod tests {
             pair_timeout: Duration::from_millis(500),
             tap: None,
         }
+    }
+
+    #[test]
+    fn drops_after_pair_are_counted_separately() {
+        let mut s = RelayStats::default();
+        s.drop_dgram(10);
+        assert_eq!(
+            (s.dropped_dgrams, s.dropped_bytes, s.dropped_after_pair),
+            (1, 10, 0)
+        );
+        s.paired_ns = Some(1);
+        s.drop_dgram(5);
+        assert_eq!(
+            (s.dropped_dgrams, s.dropped_bytes, s.dropped_after_pair),
+            (2, 15, 1)
+        );
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["dropped_after_pair"], 1);
     }
 
     #[test]
