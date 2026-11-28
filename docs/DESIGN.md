@@ -44,7 +44,7 @@ Related work shows the gap is narrow (RELATED_WORK §7). The contribution is the
 | `p2ps-sched` | `Scheduler` trait: random, rarest-first, EDF, hybrid | proto |
 | `p2ps-source` | Synthetic chunk trace (seeded), or an ffmpeg-segmented file; wall-clock publisher | proto |
 | `p2ps-peer` | Neighbor management, buffer maps, pull loop, re-serve, playout simulation. **Generic over `T: Transport`.** | proto, transport (trait only), sched, metrics |
-| `p2ps-rendezvous` | Registration, neighbor assignment, address reflection (UDP and TCP), punch coordination, relay with byte accounting | proto, metrics |
+| `p2ps-rendezvous` | Registration, neighbor assignment, address reflection (UDP and TCP), punch coordination, relay with byte accounting | proto, metrics, transport (trait only), tokio, serde_json; JSON-lines signalling over TCP (out-of-band, identical for all arms); reflexive address observed via the data transport itself |
 | `p2ps-harness` | Binary: `run` / `sweep` / `node` subcommands, TOML config, netns exec, manifest | all |
 
 **One binary:** `p2ps-harness node --role {source,peer,rendezvous} ...` runs inside a netns. `run` spawns these processes via `ip netns exec`. Using one binary means one build and one git SHA in every manifest.
