@@ -12,7 +12,15 @@ fn git(args: &[&str]) -> String {
 
 fn main() {
     let sha = git(&["rev-parse", "HEAD"]);
-    let dirty = !git(&["status", "--porcelain", "--", "crates", "Cargo.toml", "Cargo.lock"]).is_empty();
+    let dirty = !git(&[
+        "status",
+        "--porcelain",
+        "--",
+        "crates",
+        "Cargo.toml",
+        "Cargo.lock",
+    ])
+    .is_empty();
     println!("cargo:rustc-env=P2PS_BUILD_SHA={sha}");
     println!("cargo:rustc-env=P2PS_BUILD_DIRTY={dirty}");
     let root = git(&["rev-parse", "--show-toplevel"]);

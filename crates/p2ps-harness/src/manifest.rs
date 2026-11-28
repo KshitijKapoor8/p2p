@@ -177,18 +177,30 @@ impl Manifest {
         } else {
             vec![]
         };
-        let want_cc = if rc.transport_params.cc == "bbr" { "bbr" } else { "cubic" };
+        let want_cc = if rc.transport_params.cc == "bbr" {
+            "bbr"
+        } else {
+            "cubic"
+        };
         for (ns, v) in &node_sysctls {
             let f: Vec<&str> = v.split_whitespace().collect();
             let mx = (rc.transport_params.sock_buf as u64).to_string();
-            if f.len() != 5 || f[0] != want_cc || f[1] != "0" || f[2] != "0" || f[3].parse::<u64>().unwrap_or(0) < mx.parse().unwrap() || f[4].parse::<u64>().unwrap_or(0) < mx.parse().unwrap() {
+            if f.len() != 5
+                || f[0] != want_cc
+                || f[1] != "0"
+                || f[2] != "0"
+                || f[3].parse::<u64>().unwrap_or(0) < mx.parse().unwrap()
+                || f[4].parse::<u64>().unwrap_or(0) < mx.parse().unwrap()
+            {
                 invalid.push(format!("{ns} sysctl mismatch: {v}"));
             }
         }
         for (n, _, cores) in &node_cpu {
             // Each node runs a 2-worker tokio runtime; sustained >1.5 cores means it was CPU-bound.
             if *cores > NODE_CORES_INVALID {
-                invalid.push(format!("{n} used {cores:.2} cores (> {NODE_CORES_INVALID})"));
+                invalid.push(format!(
+                    "{n} used {cores:.2} cores (> {NODE_CORES_INVALID})"
+                ));
             }
         }
         if rc.net.mode == "loopback" {
@@ -248,7 +260,11 @@ pub fn node_sysctls(n: usize) -> Vec<(String, String)> {
             let v = sh(
                 "ip",
                 &[
-                    "netns", "exec", &ns, "sysctl", "-n",
+                    "netns",
+                    "exec",
+                    &ns,
+                    "sysctl",
+                    "-n",
                     "net.ipv4.tcp_congestion_control",
                     "net.ipv4.tcp_slow_start_after_idle",
                     "net.ipv4.tcp_ecn",
@@ -302,7 +318,12 @@ pub fn snapshot_qdiscs(n: usize) -> Vec<QdiscCounters> {
     for i in 0..n {
         for dev in [format!("a{i}"), format!("b{i}")] {
             let ns = format!("p2ps-m{i}");
-            let out = sh("ip", &["netns", "exec", &ns, "tc", "-s", "qdisc", "show", "dev", &dev]);
+            let out = sh(
+                "ip",
+                &[
+                    "netns", "exec", &ns, "tc", "-s", "qdisc", "show", "dev", &dev,
+                ],
+            );
             let (s, d, t) = parse_tc_stats(&out);
             v.push(QdiscCounters {
                 ns,
@@ -334,7 +355,11 @@ pub struct LossCheck {
 }
 
 impl LossCheck {
-    pub fn compute(configured_pct: f64, before: Vec<QdiscCounters>, after: Vec<QdiscCounters>) -> Self {
+    pub fn compute(
+        configured_pct: f64,
+        before: Vec<QdiscCounters>,
+        after: Vec<QdiscCounters>,
+    ) -> Self {
         // Kernel accounting, verified on 6.18 (JOURNAL 2026-11-27, netlab calibration): a tbf
         // child drop is also counted in the parent netem's `dropped`, and netem's `Sent` counts
         // only packets dequeued from the child, i.e. it excludes tbf drops. So
@@ -349,7 +374,11 @@ impl LossCheck {
             drop += nd.saturating_sub(td);
             tbf += td;
         }
-        let link = if offered > 0 { drop as f64 / offered as f64 } else { 0.0 };
+        let link = if offered > 0 {
+            drop as f64 / offered as f64
+        } else {
+            0.0
+        };
         Self {
             configured_path_loss: configured_pct / 100.0,
             measured_link_loss: link,
@@ -364,7 +393,11 @@ impl LossCheck {
     /// DESIGN §8: INVALID if measured is outside ±30% (relative) of configured.
     pub fn invalid_reason(&self) -> Option<String> {
         let (c, m) = (self.configured_path_loss, self.implied_path_loss);
-        let bad = if c == 0.0 { m > 0.001 } else { (m - c).abs() / c > 0.30 };
+        let bad = if c == 0.0 {
+            m > 0.001
+        } else {
+            (m - c).abs() / c > 0.30
+        };
         bad.then(|| format!("measured path loss {m:.4} vs configured {c:.4}"))
     }
 }
