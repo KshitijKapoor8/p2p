@@ -60,11 +60,25 @@ async fn triangle<T: PunchTransport>(kind: TransportKind, punch_timeout_ms: u64)
         })
     });
     let mut conns: HashMap<(u32, u32), Established<T>> = HashMap::new();
+    let mut results = Vec::new();
     for h in runs {
-        let (me, edges, res) = h.await.unwrap();
+        results.push(h.await.unwrap());
+    }
+    let errors: Vec<String> = results
+        .iter()
+        .flat_map(|(me, edges, res)| {
+            edges.iter().zip(res).filter_map(move |(e, r)| {
+                r.as_ref()
+                    .err()
+                    .map(|err| format!("{me}->{}: {err}", e.peer))
+            })
+        })
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (me, edges, res) in results {
         assert_eq!(res.len(), 2);
         for (e, r) in edges.iter().zip(res) {
-            let est = r.unwrap_or_else(|err| panic!("{me}->{}: {err}", e.peer));
+            let est = r.unwrap();
             assert_eq!(est.peer, e.peer, "results are in edges order");
             assert_eq!(est.report.attempt, e.attempt);
             let want_relayed = punch_timeout_ms == 0;

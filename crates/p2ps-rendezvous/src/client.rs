@@ -102,6 +102,11 @@ pub async fn register<T: Transport>(
     addr
 }
 
+/// Prefix an error with the attempt step it happened in (kind kept).
+fn step(name: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{name}: {e}"))
+}
+
 /// Wait for this attempt's PunchAt: (remote peer id, remote reflexive addr, plan).
 pub async fn await_punch_at(
     sig: &mut Signaller,
@@ -185,7 +190,9 @@ pub async fn relay_fallback<T: PunchTransport>(
         attempt,
     })
     .await?;
-    let (relay, token, plan) = await_relay_at(sig, attempt, remote, wait).await?;
+    let (relay, token, plan) = await_relay_at(sig, attempt, remote, wait)
+        .await
+        .map_err(|e| step("relay_at", e))?;
     let out = punch_relayed(t, me, remote, relay, token, plan, inbound).await;
     Ok(RelayAttempt { relay, plan, out })
 }
@@ -283,7 +290,9 @@ pub async fn peer_attempt<T: PunchTransport>(
     let t = Arc::new(T::bind(spec.bind, tcfg, tls).await?);
     let (acceptor, mut inbound) = spawn_acceptor(t.clone(), HELLO_TIMEOUT);
     let res = async {
-        let reflexive = register(sig, &*t, spec.me, spec.rdv_data, spec.attempt, spec.wait).await?;
+        let reflexive = register(sig, &*t, spec.me, spec.rdv_data, spec.attempt, spec.wait)
+            .await
+            .map_err(|e| step("register", e))?;
         if let Some(target_id) = spec.target {
             sig.send(&Signal::Connect {
                 target_id,
@@ -291,7 +300,9 @@ pub async fn peer_attempt<T: PunchTransport>(
             })
             .await?;
         }
-        let (remote, raddr, plan) = await_punch_at(sig, spec.attempt, spec.wait).await?;
+        let (remote, raddr, plan) = await_punch_at(sig, spec.attempt, spec.wait)
+            .await
+            .map_err(|e| step("punch_at", e))?;
         let out = punch(&*t, spec.me, remote, raddr, plan, &mut inbound).await;
         let ok = out.conn.is_some();
         let transport = t.kind().name();
