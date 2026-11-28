@@ -1,10 +1,14 @@
 //! Run manifest (DESIGN §10) and host CPU sampling.
 
-use crate::config::RunConfig;
-use anyhow::Result;
+use crate::config::{NatConfig, RunConfig};
+use anyhow::{bail, Result};
+use p2ps_rendezvous::server::RdvConfig;
 use p2ps_rendezvous::Graph;
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,6 +132,9 @@ pub struct Manifest {
     pub node_sysctls: Vec<(String, String)>,
     /// (node, user+sys CPU seconds) and mean cores used over the run window.
     pub node_cpu: Vec<(String, f64, f64)>,
+    /// NAT runs only (DESIGN §7, §10).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nat: Option<NatManifest>,
     pub invalid_reasons: Vec<String>,
 }
 
@@ -145,8 +152,11 @@ impl Manifest {
         exits: Vec<(String, i32)>,
         loss_check: Option<LossCheck>,
         node_cpu: Vec<(String, f64)>,
+        nat: Option<NatManifest>,
     ) -> Result<Self> {
-        let wall_s = (end_ns.saturating_sub(t0_ns)) as f64 / 1e9 + 2.0;
+        // Processes run from 2 s before the first phase (setup in NAT runs, else t0) to the end.
+        let start_ns = nat.as_ref().map_or(t0_ns, |n| n.setup_start_ns);
+        let wall_s = (end_ns.saturating_sub(start_ns)) as f64 / 1e9 + 2.0;
         let node_cpu: Vec<(String, f64, f64)> = node_cpu
             .into_iter()
             .map(|(n, c)| (n, c, c / wall_s))
@@ -182,18 +192,17 @@ impl Manifest {
         } else {
             "cubic"
         };
-        for (ns, v) in &node_sysctls {
-            let f: Vec<&str> = v.split_whitespace().collect();
-            let mx = (rc.transport_params.sock_buf as u64).to_string();
-            if f.len() != 5
-                || f[0] != want_cc
-                || f[1] != "0"
-                || f[2] != "0"
-                || f[3].parse::<u64>().unwrap_or(0) < mx.parse().unwrap()
-                || f[4].parse::<u64>().unwrap_or(0) < mx.parse().unwrap()
-            {
+        let relay_sysctls = nat
+            .as_ref()
+            .and_then(|n| n.relay_sysctls.as_ref())
+            .map(|v| ("p2ps-relay".to_string(), v.clone()));
+        for (ns, v) in node_sysctls.iter().chain(relay_sysctls.iter()) {
+            if !sysctls_ok(v, want_cc, rc.transport_params.sock_buf as u64) {
                 invalid.push(format!("{ns} sysctl mismatch: {v}"));
             }
+        }
+        if let Some(n) = &nat {
+            invalid.extend(n.invalid_reasons());
         }
         for (n, _, cores) in &node_cpu {
             // Each node runs a 2-worker tokio runtime; sustained >1.5 cores means it was CPU-bound.
@@ -235,9 +244,381 @@ impl Manifest {
             loss_check,
             node_sysctls,
             node_cpu,
+            nat,
             invalid_reasons: invalid,
         })
     }
+}
+
+/// "cc ssai ecn rmem_max wmem_max" read back from a netns matches DESIGN §5.
+pub fn sysctls_ok(v: &str, want_cc: &str, sock_buf: u64) -> bool {
+    let f: Vec<&str> = v.split_whitespace().collect();
+    f.len() == 5
+        && f[0] == want_cc
+        && f[1] == "0"
+        && f[2] == "0"
+        && f[3].parse::<u64>().unwrap_or(0) >= sock_buf
+        && f[4].parse::<u64>().unwrap_or(0) >= sock_buf
+}
+
+/// A NAT gateway as found before the run.
+#[derive(Serialize, Clone, Debug)]
+pub struct Gateway {
+    pub id: u32,
+    pub netns: String,
+    /// From the `p2ps-nat:<type>` comment of table `ip p2ps-nat`.
+    pub label: String,
+    /// SHA-256 of `nft -s -t list ruleset` (stateless, set contents omitted).
+    pub ruleset_sha256: String,
+}
+
+/// The rendezvous process of a NAT run.
+#[derive(Serialize, Clone, Debug)]
+pub struct RdvManifest {
+    /// `None` = loopback (runs in the harness's netns).
+    pub netns: Option<String>,
+    pub json: SocketAddr,
+    pub data: SocketAddr,
+    pub punch_timeout_ms: u64,
+    pub relay_timeout_ms: u64,
+    pub lead_rtts: u64,
+    pub min_lead_ms: u64,
+    pub wait_ms: u64,
+    pub relay_idle_ms: u64,
+    pub relay_sock_buf: usize,
+    pub exit_code: i32,
+    /// It exited before the harness stopped it.
+    pub crashed: bool,
+}
+
+impl RdvManifest {
+    pub fn new(netns: Option<String>, json: SocketAddr, data: SocketAddr, c: &RdvConfig) -> Self {
+        Self {
+            netns,
+            json,
+            data,
+            punch_timeout_ms: c.punch_timeout_ms,
+            relay_timeout_ms: c.relay_timeout_ms,
+            lead_rtts: c.lead_rtts,
+            min_lead_ms: c.min_lead_ms,
+            wait_ms: c.wait_ms,
+            relay_idle_ms: c.relay_idle_ms,
+            relay_sock_buf: c.relay_sock_buf,
+            exit_code: 0,
+            crashed: false,
+        }
+    }
+}
+
+/// One overlay edge's setup outcome, from both sides' `<node>.punch.jsonl`.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct EdgeRecord {
+    /// a < b.
+    pub a: u32,
+    pub b: u32,
+    pub attempt: u32,
+    /// "type(a)/type(b)".
+    pub nat_pair: String,
+    /// The common method of both sides (punched | relayed | ...), else "<a's>|<b's>".
+    pub method: String,
+    /// Max over both sides.
+    pub punch_elapsed_ns: Option<u64>,
+    pub relay_elapsed_ns: Option<u64>,
+    /// When the edge was usable on both sides (max over sides); `None` = not established.
+    pub up_ns: Option<u64>,
+}
+
+/// Sum over all relay sessions.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct RelayTotals {
+    pub sessions: u64,
+    pub relayed_bytes: u64,
+    pub dropped_dgrams: u64,
+    pub dropped_after_pair: u64,
+    pub framing_bytes: u64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct NatManifest {
+    pub types: BTreeMap<String, String>,
+    pub gateways: Vec<Gateway>,
+    pub rendezvous: RdvManifest,
+    /// "cc ssai ecn rmem_max wmem_max" read back in p2ps-relay (netlab only).
+    pub relay_sysctls: Option<String>,
+    pub setup_start_ns: u64,
+    pub t0_ns: u64,
+    pub setup_ms: u64,
+    pub edges: Vec<EdgeRecord>,
+    /// (a, b), sorted.
+    pub relayed_edges: Vec<(u32, u32)>,
+    /// The rendezvous's `relayed` report lines, verbatim.
+    pub relay_sessions: Vec<Value>,
+    pub relay_totals: RelayTotals,
+    /// rdv.jsonl was present with at least one report line.
+    pub rdv_log_ok: bool,
+}
+
+/// Time the side's connection became usable: punch at_ns + elapsed, or relay at_ns + connect.
+fn side_up(v: &Value) -> Option<u64> {
+    let u = |k: &str| v.get(k).and_then(Value::as_u64);
+    if v.get("ok") == Some(&Value::Bool(true)) {
+        Some(u("at_ns")? + u("elapsed_ns")?)
+    } else if v.get("relay_ok") == Some(&Value::Bool(true)) {
+        Some(u("relay_at_ns")? + u("relay_connect_ns")?)
+    } else {
+        None
+    }
+}
+
+/// Combine the two sides' attempt reports (`None` = missing) of edge (a, b).
+pub fn edge_record(
+    a: u32,
+    b: u32,
+    attempt: u32,
+    nat_pair: String,
+    ra: Option<&Value>,
+    rb: Option<&Value>,
+) -> EdgeRecord {
+    let method = |r: Option<&Value>| {
+        r.and_then(|v| v.get("method"))
+            .and_then(Value::as_str)
+            .unwrap_or("missing")
+            .to_string()
+    };
+    let (ma, mb) = (method(ra), method(rb));
+    let max_of = |k: &str| {
+        [ra, rb]
+            .iter()
+            .filter_map(|r| r.and_then(|v| v.get(k)).and_then(Value::as_u64))
+            .max()
+    };
+    let up = match (ra.and_then(side_up), rb.and_then(side_up)) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        _ => None,
+    };
+    EdgeRecord {
+        a,
+        b,
+        attempt,
+        nat_pair,
+        method: if ma == mb { ma } else { format!("{ma}|{mb}") },
+        punch_elapsed_ns: max_of("elapsed_ns"),
+        relay_elapsed_ns: max_of("relay_elapsed_ns"),
+        up_ns: up,
+    }
+}
+
+/// Parse a JSON-lines file; `None` if it cannot be read. Unparseable lines are skipped.
+pub fn read_jsonl(p: &Path) -> Option<Vec<Value>> {
+    let s = std::fs::read_to_string(p).ok()?;
+    Some(
+        s.lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect(),
+    )
+}
+
+pub fn relay_totals(sessions: &[Value]) -> RelayTotals {
+    let sum = |k: &str| {
+        sessions
+            .iter()
+            .filter_map(|v| v.get(k).and_then(Value::as_u64))
+            .sum()
+    };
+    RelayTotals {
+        sessions: sessions.len() as u64,
+        relayed_bytes: sum("relayed_bytes"),
+        dropped_dgrams: sum("dropped_dgrams"),
+        dropped_after_pair: sum("dropped_after_pair"),
+        framing_bytes: sum("framing_bytes"),
+    }
+}
+
+impl NatManifest {
+    /// Assemble from the run directory after all processes exited: `<node>.punch.jsonl` per
+    /// node (node names: "src", "p<i>") and the rendezvous's `rdv.jsonl`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect(
+        nat: &NatConfig,
+        dir: &Path,
+        graph: &Graph,
+        gateways: Vec<Gateway>,
+        rendezvous: RdvManifest,
+        relay_sysctls: Option<String>,
+        setup_start_ns: u64,
+        t0_ns: u64,
+    ) -> Self {
+        let mut reports: HashMap<(u32, u32), Value> = HashMap::new();
+        for i in 0..graph.n {
+            let name = if i == 0 {
+                "src".into()
+            } else {
+                format!("p{i}")
+            };
+            for v in read_jsonl(&dir.join(format!("{name}.punch.jsonl"))).unwrap_or_default() {
+                let id = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as u32);
+                if let (Some(me), Some(r)) = (id("peer_id"), id("remote")) {
+                    reports.insert((me, r), v);
+                }
+            }
+        }
+        let mut edges = Vec::new();
+        for (a, adj) in graph.adj.iter().enumerate() {
+            for &b in adj.iter().filter(|&&b| b > a) {
+                let (a, b) = (a as u32, b as u32);
+                edges.push(edge_record(
+                    a,
+                    b,
+                    p2ps_rendezvous::client::edge_attempt(a, b),
+                    nat.nat_pair(a as usize, b as usize),
+                    reports.get(&(a, b)),
+                    reports.get(&(b, a)),
+                ));
+            }
+        }
+        let mut relayed_edges: Vec<(u32, u32)> = edges
+            .iter()
+            .filter(|e| e.method == "relayed")
+            .map(|e| (e.a, e.b))
+            .collect();
+        relayed_edges.sort_unstable();
+        let rdv = read_jsonl(&dir.join("rdv.jsonl"));
+        let rdv_log_ok = rdv.as_ref().is_some_and(|v| !v.is_empty());
+        let relay_sessions: Vec<Value> = rdv
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| v.get("rdv").and_then(Value::as_str) == Some("relayed"))
+            .collect();
+        Self {
+            types: nat.types.clone(),
+            gateways,
+            rendezvous,
+            relay_sysctls,
+            setup_start_ns,
+            t0_ns,
+            setup_ms: nat.setup_ms,
+            edges,
+            relayed_edges,
+            relay_totals: relay_totals(&relay_sessions),
+            relay_sessions,
+            rdv_log_ok,
+        }
+    }
+
+    /// NAT INVALID reasons (DESIGN §8).
+    pub fn invalid_reasons(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        let list = |f: &dyn Fn(&EdgeRecord) -> bool| {
+            self.edges
+                .iter()
+                .filter(|e| f(e))
+                .map(|e| format!("{}-{}", e.a, e.b))
+                .collect::<Vec<_>>()
+        };
+        let down = list(&|e| e.up_ns.is_none());
+        if !down.is_empty() {
+            v.push(format!("edge_not_established: {}", down.join(" ")));
+        }
+        let late = list(&|e| e.up_ns.is_some_and(|u| u > self.t0_ns));
+        if !late.is_empty() {
+            v.push(format!("edge_up_after_t0: {}", late.join(" ")));
+        }
+        if self.relay_totals.dropped_after_pair > 0 {
+            v.push(format!(
+                "relay_drops_after_pair: {} datagrams",
+                self.relay_totals.dropped_after_pair
+            ));
+        }
+        if self.rendezvous.crashed {
+            v.push(format!(
+                "rendezvous_crashed: exited {} before the end of the run",
+                self.rendezvous.exit_code
+            ));
+        }
+        if !self.rdv_log_ok {
+            v.push("rdv_log_missing".into());
+        }
+        v
+    }
+}
+
+/// Names of all network namespaces (`ip netns list`).
+pub fn netns_list() -> Vec<String> {
+    sh("ip", &["netns", "list"])
+        .lines()
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .collect()
+}
+
+/// The `p2ps-nat:<type>` label in `nft list table ip p2ps-nat` output.
+pub fn parse_nat_label(table: &str) -> Option<String> {
+    let i = table.find("comment \"p2ps-nat:")? + "comment \"p2ps-nat:".len();
+    let rest = &table[i..];
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+/// Check gateway `p2ps-g<id>` against the config: it must exist iff the node is NATed, with
+/// the configured label.
+pub fn check_gateway(
+    id: u32,
+    want: Option<&str>,
+    exists: bool,
+    label: Option<&str>,
+) -> std::result::Result<(), String> {
+    match (want, exists) {
+        (None, false) => Ok(()),
+        (None, true) => Err(format!(
+            "p2ps-g{id} exists but node {id} is public in the config"
+        )),
+        (Some(t), false) => Err(format!(
+            "p2ps-g{id} missing; the config says node {id} is {t} (set P2PS_NAT)"
+        )),
+        (Some(t), true) if label == Some(t) => Ok(()),
+        (Some(t), true) => Err(format!(
+            "p2ps-g{id} is labelled {label:?}, the config says {t}"
+        )),
+    }
+}
+
+/// Before a netlab NAT run: verify every gateway's label against `nat.types`, and that the
+/// relay netns exists. Any mismatch is an error (no run, no data).
+pub fn nat_preflight(nat: &NatConfig, n_peers: usize) -> Result<Vec<Gateway>> {
+    let ns = netns_list();
+    if !ns.iter().any(|n| n == "p2ps-relay") {
+        bail!("netns p2ps-relay missing: bring netlab up with P2PS_RELAY=1");
+    }
+    let mut gws = Vec::new();
+    for id in 1..=n_peers as u32 {
+        let gw = format!("p2ps-g{id}");
+        let exists = ns.contains(&gw);
+        let want = nat.type_of(id as usize);
+        let label = exists
+            .then(|| {
+                parse_nat_label(&sh(
+                    "ip",
+                    &[
+                        "netns", "exec", &gw, "nft", "list", "table", "ip", "p2ps-nat",
+                    ],
+                ))
+            })
+            .flatten();
+        if let Err(e) = check_gateway(id, want, exists, label.as_deref()) {
+            bail!("NAT preflight: {e}");
+        }
+        if let Some(label) = label {
+            let rules = sh(
+                "ip",
+                &["netns", "exec", &gw, "nft", "-s", "-t", "list", "ruleset"],
+            );
+            gws.push(Gateway {
+                id,
+                netns: gw,
+                label,
+                ruleset_sha256: format!("{:x}", Sha256::digest(rules.as_bytes())),
+            });
+        }
+    }
+    Ok(gws)
 }
 
 /// Raw qdisc counters for one access-link port (netlab mode).
@@ -257,24 +638,30 @@ pub fn node_sysctls(n: usize) -> Vec<(String, String)> {
     (0..n)
         .map(|i| {
             let ns = format!("p2ps-n{i}");
-            let v = sh(
-                "ip",
-                &[
-                    "netns",
-                    "exec",
-                    &ns,
-                    "sysctl",
-                    "-n",
-                    "net.ipv4.tcp_congestion_control",
-                    "net.ipv4.tcp_slow_start_after_idle",
-                    "net.ipv4.tcp_ecn",
-                    "net.core.rmem_max",
-                    "net.core.wmem_max",
-                ],
-            );
-            (ns, v.split_whitespace().collect::<Vec<_>>().join(" "))
+            let v = ns_sysctls(&ns);
+            (ns, v)
         })
         .collect()
+}
+
+/// "cc ssai ecn rmem_max wmem_max" as read inside netns `ns`.
+pub fn ns_sysctls(ns: &str) -> String {
+    let v = sh(
+        "ip",
+        &[
+            "netns",
+            "exec",
+            ns,
+            "sysctl",
+            "-n",
+            "net.ipv4.tcp_congestion_control",
+            "net.ipv4.tcp_slow_start_after_idle",
+            "net.ipv4.tcp_ecn",
+            "net.core.rmem_max",
+            "net.core.wmem_max",
+        ],
+    );
+    v.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parse `tc -s qdisc show` output: (netem sent pkts, netem dropped, tbf dropped).
@@ -405,6 +792,117 @@ impl LossCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sysctl_check() {
+        assert!(sysctls_ok("cubic 0 0 4194304 4194304", "cubic", 4 << 20));
+        assert!(!sysctls_ok("cubic 0 0 212992 4194304", "cubic", 4 << 20));
+        assert!(!sysctls_ok("bbr 0 0 4194304 4194304", "cubic", 4 << 20));
+        assert!(!sysctls_ok("cubic 1 0 4194304 4194304", "cubic", 4 << 20));
+        assert!(!sysctls_ok("", "cubic", 4 << 20));
+    }
+
+    #[test]
+    fn nat_label_and_gateway_check() {
+        let t = "table ip p2ps-nat {\n\tcomment \"p2ps-nat:eim-eif\"\n\tset udp_map {";
+        assert_eq!(parse_nat_label(t).as_deref(), Some("eim-eif"));
+        assert_eq!(parse_nat_label("Error: No such file"), None);
+        assert!(check_gateway(1, None, false, None).is_ok());
+        assert!(check_gateway(1, Some("edm"), true, Some("edm")).is_ok());
+        assert!(check_gateway(1, None, true, Some("eim")).is_err());
+        assert!(check_gateway(1, Some("edm"), false, None).is_err());
+        assert!(check_gateway(1, Some("edm"), true, Some("eim")).is_err());
+        assert!(check_gateway(1, Some("edm"), true, None).is_err());
+    }
+
+    fn punched(me: u32, remote: u32, at: u64, el: u64) -> Value {
+        json!({"peer_id": me, "remote": remote, "ok": true, "method": "punched",
+               "at_ns": at, "elapsed_ns": el, "relay_ok": null})
+    }
+
+    fn relayed(me: u32, remote: u32, el: u64, rat: u64, rc: u64, rel: u64) -> Value {
+        json!({"peer_id": me, "remote": remote, "ok": false, "method": "relayed",
+               "at_ns": 10, "elapsed_ns": el, "relay_ok": true, "relay_at_ns": rat,
+               "relay_connect_ns": rc, "relay_elapsed_ns": rel})
+    }
+
+    #[test]
+    fn edge_records() {
+        let (a, b) = (punched(1, 2, 100, 5), punched(2, 1, 100, 9));
+        let e = edge_record(1, 2, 7, "eim/eim".into(), Some(&a), Some(&b));
+        assert_eq!(e.method, "punched");
+        assert_eq!((e.punch_elapsed_ns, e.relay_elapsed_ns), (Some(9), None));
+        assert_eq!(e.up_ns, Some(109));
+        let (a, b) = (
+            relayed(1, 3, 50, 200, 30, 70),
+            relayed(3, 1, 50, 200, 40, 80),
+        );
+        let e = edge_record(1, 3, 3, "eim/edm".into(), Some(&a), Some(&b));
+        assert_eq!(e.method, "relayed");
+        assert_eq!(
+            (e.punch_elapsed_ns, e.relay_elapsed_ns),
+            (Some(50), Some(80))
+        );
+        assert_eq!(e.up_ns, Some(240));
+        let e = edge_record(1, 3, 3, "eim/edm".into(), Some(&a), None);
+        assert_eq!(e.method, "relayed|missing");
+        assert_eq!(e.up_ns, None);
+        let f = json!({"peer_id": 3, "remote": 1, "ok": false, "method": "relay-failed"});
+        let e = edge_record(1, 3, 3, "eim/edm".into(), Some(&a), Some(&f));
+        assert_eq!((e.method.as_str(), e.up_ns), ("relayed|relay-failed", None));
+    }
+
+    fn nat_manifest(edges: Vec<EdgeRecord>, sessions: Vec<Value>) -> NatManifest {
+        let rc = RdvConfig::default();
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        NatManifest {
+            types: BTreeMap::new(),
+            gateways: vec![],
+            rendezvous: RdvManifest::new(None, addr, addr, &rc),
+            relay_sysctls: None,
+            setup_start_ns: 0,
+            t0_ns: 1000,
+            setup_ms: 1,
+            edges,
+            relayed_edges: vec![],
+            relay_totals: relay_totals(&sessions),
+            relay_sessions: sessions,
+            rdv_log_ok: true,
+        }
+    }
+
+    #[test]
+    fn nat_invalid_reasons() {
+        let up = |a, b, up_ns| EdgeRecord {
+            a,
+            b,
+            attempt: 0,
+            nat_pair: String::new(),
+            method: "punched".into(),
+            punch_elapsed_ns: None,
+            relay_elapsed_ns: None,
+            up_ns,
+        };
+        let s = |d| json!({"rdv": "relayed", "relayed_bytes": 10, "dropped_after_pair": d});
+        let ok = nat_manifest(vec![up(0, 1, Some(999))], vec![s(0), s(0)]);
+        assert!(ok.invalid_reasons().is_empty());
+        assert_eq!(ok.relay_totals.sessions, 2);
+        assert_eq!(ok.relay_totals.relayed_bytes, 20);
+        let mut bad = nat_manifest(
+            vec![up(0, 1, None), up(1, 2, Some(1001)), up(0, 2, Some(5))],
+            vec![s(0), s(3)],
+        );
+        bad.rendezvous.crashed = true;
+        bad.rdv_log_ok = false;
+        let r = bad.invalid_reasons();
+        assert_eq!(r.len(), 5, "{r:?}");
+        assert_eq!(r[0], "edge_not_established: 0-1");
+        assert_eq!(r[1], "edge_up_after_t0: 1-2");
+        assert!(r[2].starts_with("relay_drops_after_pair: 3"));
+        assert!(r[3].starts_with("rendezvous_crashed"));
+        assert_eq!(r[4], "rdv_log_missing");
+    }
 
     #[test]
     fn parses_tc_output() {
