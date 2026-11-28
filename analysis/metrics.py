@@ -118,7 +118,7 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
                     uniq += e["size"]
                     hop_delay.setdefault(e["hop"], []).append((e["t"] - e["pub_ns"]) / NS)
         elif ev == "ctrl_rx" and e["type"] in ("request", "buffermap"):  # M7 per DESIGN §8
-            if e["t"] >= ss_start:
+            if e["sent_ns"] >= ss_start:  # sent in steady state (JOURNAL 2026-11-28, M7 pre-join)
                 ctrl_lat.append((e["t"] - e["sent_ns"]) / NS)
         elif ev == "conn_up" and e["initiator"]:  # M9: dial side only (review N5)
             hs.append(e["handshake_ns"] / NS)
