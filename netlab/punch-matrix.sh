@@ -3,6 +3,8 @@
 #   P2PS_NAT="1:eim 2:eim 3:edm 4:edm 5:eim-eif 6:eim-adf" netlab/session.sh 7 netlab/punch-matrix.sh <bin> <out_dir> <attempts> <transports...>
 # Rendezvous on public node 0. Each NAT pair x transport: fresh rendezvous, passive target + initiator,
 # <attempts> attempts each from fresh ports (fresh NAT mappings). Path: 80 ms RTT, PUNCH_LOSS% loss (default 0).
+# RELAY=1: peers fall back to the rendezvous's relay after a failed punch (--relay); the rendezvous
+# prints one "relayed" JSON line per relay session (byte accounting) when it ends or on SIGTERM.
 set -euo pipefail
 bin=$1 out=$2 n=$3; shift 3
 mkdir -p "$out"
@@ -10,6 +12,7 @@ tls=$(mktemp -d)
 "$bin" punch --role gen-tls --tls-dir "$tls"
 # Optional path loss via PUNCH_LOSS (percent, random), default 0.
 netlab/shape.sh 80 "${PUNCH_LOSS:-0}" random 100 100 100 1 >/dev/null
+relay=(); [[ "${RELAY:-0}" == 1 ]] && relay=(--relay)
 declare -A lab=([1]=eim [2]=eim [3]=edm [4]=edm [5]=eim-eif [6]=eim-adf)
 pairs="1,2 1,5 1,6 1,3 3,4 5,3 6,3"
 for t in "$@"; do for p in $pairs; do
@@ -18,15 +21,20 @@ for t in "$@"; do for p in $pairs; do
      --json 10.0.0.10:7000 --data 10.0.0.10:7001 --timeout-ms 5000 > "$out/$tag.rdv.jsonl" 2>"$out/$tag.rdv.err" &
   rp=$!; sleep 0.5
   ip netns exec "p2ps-n$b" "$bin" punch --role peer --id "$b" --transport "$t" --tls-dir "$tls" \
-     --json 10.0.0.10:7000 --data 10.0.0.10:7001 --bind "192.168.$b.2" --attempts "$n" --nat-pair "$np" \
+     --json 10.0.0.10:7000 --data 10.0.0.10:7001 --bind "192.168.$b.2" --attempts "$n" --nat-pair "$np" "${relay[@]}" \
      --log "$out/$tag.p$b.events.jsonl" > "$out/$tag.p$b.jsonl" 2>"$out/$tag.p$b.err" &
   bp=$!; sleep 0.3
   ip netns exec "p2ps-n$a" "$bin" punch --role peer --id "$a" --target "$b" --transport "$t" --tls-dir "$tls" \
-     --json 10.0.0.10:7000 --data 10.0.0.10:7001 --bind "192.168.$a.2" --attempts "$n" --nat-pair "$np" \
+     --json 10.0.0.10:7000 --data 10.0.0.10:7001 --bind "192.168.$a.2" --attempts "$n" --nat-pair "$np" "${relay[@]}" \
      --log "$out/$tag.p$a.events.jsonl" > "$out/$tag.p$a.jsonl" 2>"$out/$tag.p$a.err" || true
   wait "$bp" || true
   kill "$rp" 2>/dev/null || true; wait "$rp" 2>/dev/null || true
   ok=$(grep -c '"ok":true' "$out/$tag.p$a.jsonl" || true)
-  echo "$tag: $ok/$n ok (initiator view)"
+  if [[ ${#relay[@]} -gt 0 ]]; then
+    rl=$(grep -c '"relay_ok":true' "$out/$tag.p$a.jsonl" || true)
+    echo "$tag: punched $ok/$n, relayed $rl/$n (initiator view)"
+  else
+    echo "$tag: $ok/$n ok (initiator view)"
+  fi
 done; done
 rm -rf "$tls"
