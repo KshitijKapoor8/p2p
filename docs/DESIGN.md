@@ -95,14 +95,15 @@ Async fn in traits is used natively (Rust ≥1.75). The peer is generic over `T`
 | Control | QUIC (quinn 0.11) | TCP (tokio + tokio-rustls) |
 |---|---|---|
 | CC | `CubicConfig` | `net.ipv4.tcp_congestion_control=cubic`, set in every netns |
-| Initial window | quinn default (14720 B ≈ 10×MSS); matched to Linux IW10 | IW10 (kernel default) |
-| Slow start after idle | verify quinn's behaviour at implementation (JOURNAL); 1 s chunk bursts make this matter | `net.ipv4.tcp_slow_start_after_idle=0` in every netns |
+| Initial window | set explicitly to 14480 B (quinn's default is 12000 B), matching Linux IW10 at MSS 1448 | IW10 (kernel default) |
+| Slow start after idle | quinn never resets cwnd on idle (verified in quinn-proto 0.11.19) | `net.ipv4.tcp_slow_start_after_idle=0` in every netns | `net.ipv4.tcp_slow_start_after_idle=0` in every netns |
 | TLS | rustls 0.23, same provider (ring), TLS13_AES_128_GCM_SHA256 only, ECDSA P-256 self-signed, no resumption or 0-RTT | identical |
 | Nagle | n/a | `TCP_NODELAY` |
 | Buffers / windows | `SO_SNDBUF`/`SO_RCVBUF` = 4 MiB; `receive_window` = `stream_receive_window` = `send_window` = 4 MiB; `max_concurrent_uni_streams` = 1024 | `SO_SNDBUF`/`SO_RCVBUF` = 4 MiB (this disables autotuning on both sides) |
 | ECN | off | `net.ipv4.tcp_ecn=0` |
-| MTU | 1500 on all veths; quinn PMTUD off (`mtu_discovery_config(None)`), `initial_mtu` 1452 | MSS derived from 1500 |
+| MTU | 1500 on all veths; quinn PMTUD off, `initial_mtu` = `min_mtu` = 1452, so the black-hole detector cannot drop to 1200 under loss | MSS derived from 1500 |
 | GSO / GRO | quinn default (on); recorded | kernel default; recorded |
+| Pacing | **always on in quinn, cannot be disabled** | none (Cubic without fq); a known asymmetry, see THREATS #2 |
 
 The 4 MiB buffers exceed the BDP for the largest cell (200 ms × 20 Mbps = 500 KB) by 8×, so flow control should never bind. The harness logs whether it does, via quinn stats or `ss -ti`.
 

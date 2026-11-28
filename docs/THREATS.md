@@ -7,7 +7,7 @@ Each threat below gives its mitigation and the residual risk that remains after 
    - *The threat:* the two stacks differ in more than multiplexing. Loss recovery (RACK-TLP and PRR in Linux, RFC 9002 in quinn), pacing, HyStart, ACK frequency, GSO and CPU cost all differ.
    - *Mitigation:* the **QUIC-single** ablation (H3) is the main control. QUIC-multi vs QUIC-single shares the whole stack and differs only in stream use.
    - *Residual:* TCP vs QUIC-single differences are stack effects. They are reported as such and not attributed to HoL.
-2. **Congestion-control parity.** Both stacks are set to Cubic, but the two Cubic implementations are not identical. A BBR sensitivity sweep is run if feasible. The initial window and slow-start-after-idle settings are aligned and recorded.
+2. **Congestion-control parity.** Both stacks are set to Cubic, but the two Cubic implementations are not identical. Known differences: quinn always paces and Linux TCP does not (without fq); quinn's cubic epoch keeps running through idle periods; loss recovery differs (RACK-TLP vs RFC 9002). QUIC-single shares all of these with QUIC-multi, so the H3 contrast is unaffected; only the TCP-vs-QUIC-single gap absorbs them. A BBR sensitivity sweep is run if feasible. The initial window and slow-start-after-idle settings are aligned and recorded.
 3. **Single-host emulation and CPU contention.**
    - *The threat:* all nodes share 16 cores. Userspace QUIC and TLS cost more CPU, and saturation would masquerade as network loss.
    - *Mitigation:* per-run CPU is recorded, and any run above 80% is INVALID. Runs execute serially.

@@ -14,4 +14,3 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
 socket2.workspace = true
-anyhow.workspace = true

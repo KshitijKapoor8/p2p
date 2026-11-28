@@ -10,8 +10,11 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+mod common;
 pub mod quic;
 pub mod tcp;
+#[cfg(test)]
+mod tests;
 pub mod tls;
 
 /// Which arm. Used for manifests/logging and in the harness's dispatch only.
