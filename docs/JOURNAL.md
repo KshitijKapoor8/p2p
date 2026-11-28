@@ -563,3 +563,20 @@ The review found 6 BLOCKING and 16 non-blocking items. **Earlier entries are cor
 - **3. M7 in NAT runs:** about 2% of control messages are sent before the receiver joins and sit queued for up to 2.5 s. They dominate p99 and mask the arm difference: quic-multi p99 770 → 154 ms and tcp 797 → 521 ms when those messages are excluded.
   - **Decision:** M7 counts only messages with `sent_ns` ≥ receiver join + warm-up. This already follows from the B1 steady-state rule, but metrics.py checks the *receive* time. Changing it to the send time is an analysis-only change, applied next.
 - The PLAN is updated accordingly.
+
+## 2026-11-28: Overnight unattended chain (`netlab/chains/overnight-20261128.sh`)
+The user is leaving the machine on overnight. Steps run in order; per-step logs and exit codes go to `results/overnight-logs/`.
+1. Wait for the mini-sweep and calibration to finish.
+2. Preserve the 87ad37e binary as `target-mini/p2ps-harness`.
+3. Re-run the CPU-INVALID cell, all 4 arms (`configs/sweeps/mini-rerun.toml`), with the same binary.
+4. Close **M75 B6**: check the tree is clean, then release build, workspace tests and clippy at HEAD.
+5. Close **M75 B4**: natverify, keeping the raw JSON.
+6. Close **M75 B6**: the RTT 20 ms QUIC-multi smoke (`configs/smoke-rtt20.toml`).
+7. Re-run the H4 matrix with provenance, both directions, relay on, at 0% and 5% loss (`results/h4-v3-loss{0,5}`). This uses the **current** id-order-dependent tie-break and serves as the documented baseline before the architect-gated fix.
+8. Mini-sweep seeds 6–10 with the 87ad37e binary (`configs/sweeps/mini-s6-10.toml`, about 4.5 h), so that pooled mini cells reach n = 10 from one binary.
+   - The flat netlab path (`up.sh` without P2PS_NAT/P2PS_RELAY, `shape.sh`, `base-netlab.toml`) is unchanged since 87ad37e (checked with `git diff`).
+9. Analysis.
+
+**Not run overnight, and why:**
+- **The full core sweep.** HyStart is still asymmetric (THREATS #28). Disabling it needs real root, which is the user's action, and 33 h on a known-confounded configuration is a poor use of time.
+- **A BBR sweep.** `up.sh` hard-codes cubic, so it needs netlab and harness changes first.

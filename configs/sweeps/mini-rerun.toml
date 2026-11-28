@@ -1,0 +1,10 @@
+# Re-run of the one CPU-INVALID mini cell (tcp_br600k_loss0_rtt80_random_s1; JOURNAL 2026-11-27),
+# all four arms so the paired set comes from one session, same binary (87ad37e) as the mini-sweep.
+base = "configs/base-netlab.toml"
+name = "mini-rerun"
+transports = ["quic-multi", "quic-multi-rr", "quic-single", "tcp"]
+bitrate_bps = [600000]
+loss_pct = [0.0]
+rtt_ms = [80]
+burst = ["random"]
+seeds = [1]

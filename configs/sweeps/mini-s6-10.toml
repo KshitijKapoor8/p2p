@@ -1,0 +1,11 @@
+# Mini-sweep extension: seeds 6-10, same grid, same binary (87ad37e) as seeds 1-5, so the pooled
+# mini data reach n=10 per cell (JOURNAL 2026-11-28 overnight plan). Same output root "mini".
+# Cells as in mini.toml: 4 arms x bitrate {1.2, 0.6} Mbps x loss {0,2,5}% x RTT 80 ms x random.
+base = "configs/base-netlab.toml"
+name = "mini"
+transports = ["quic-multi", "quic-multi-rr", "quic-single", "tcp"]
+bitrate_bps = [1200000, 600000]
+loss_pct = [0.0, 2.0, 5.0]
+rtt_ms = [80]
+burst = ["random"]
+seeds = [6, 7, 8, 9, 10]
