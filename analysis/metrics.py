@@ -81,6 +81,7 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
     delta = cfg["peer"]["delta_ms"] * 1_000_000
     pub = lambda s: t0 + (s + 1) * D  # noqa: E731
     join = next(e["t"] for e in evs if e["ev"] == "join")
+    n_chunks = cfg["stream_s"] * 1000 // cfg["chunk_ms"]
     run_end = next((e["t"] for e in evs if e["ev"] == "run_end"), end)
 
     rx: dict[int, int] = {}
@@ -92,6 +93,7 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
     stall_open = None
     stalls, stall_ns = 0, 0
     play_start = None
+    stall_end_of_stream = None
     for e in evs:
         ev = e["ev"]
         if ev == "chunk_rx":
@@ -113,6 +115,9 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
         elif ev == "play":
             play.setdefault(e["seq"], e["t"])
         elif ev == "stall_start":
+            if e["seq"] >= n_chunks:  # end of stream, not a stall
+                stall_end_of_stream = e["t"]
+                continue
             stalls += 1
             stall_open = e["t"]
         elif ev == "stall_end" and stall_open is not None:
@@ -122,7 +127,6 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
         stall_ns += run_end - stall_open
 
     # S_p: seqs with pub(s) >= join + warmup and pub(s) <= end - Δ, and published at all.
-    n_chunks = cfg["stream_s"] * 1000 // cfg["chunk_ms"]
     counted = [s for s in range(n_chunks) if pub(s) >= join + WARMUP_S * NS and pub(s) <= end - delta]
     deadline_slack = delta + int(slack_s * NS)
     ok = sum(1 for s in counted if s in rx and rx[s] <= pub(s) + deadline_slack)
@@ -143,6 +147,8 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
     ctrl_bytes = sum(b["ctrl_rx"] for b in last_bytes.values())
 
     e2e = [(play[s] - pub(s)) / NS for s in counted if s in play]
+    if stall_end_of_stream is not None:
+        run_end = stall_end_of_stream
     played_for = (run_end - play_start) if play_start else 0
     return PeerMetrics(
         node=node,
