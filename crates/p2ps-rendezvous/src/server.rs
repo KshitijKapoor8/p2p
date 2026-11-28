@@ -339,6 +339,14 @@ async fn session(s: TcpStream, sh: Arc<Shared>) {
                     let _ = out.send(Signal::Error { msg });
                     continue;
                 };
+                // Observed must be queued BEFORE the registration becomes visible: a waiting
+                // Connect from the other peer then sends PunchAt, and a PunchAt queued ahead of
+                // Observed would be skipped by the peer's `register` (it waits for Observed)
+                // and lost (JOURNAL 2026-11-27, NAT streaming runs).
+                let _ = out.send(Signal::Observed {
+                    addr: seen.addr,
+                    attempt,
+                });
                 sh.st.lock().unwrap().regs.insert(
                     (peer_id, attempt),
                     Reg {
@@ -347,10 +355,6 @@ async fn session(s: TcpStream, sh: Arc<Shared>) {
                     },
                 );
                 sh.changed.notify_waiters();
-                let _ = out.send(Signal::Observed {
-                    addr: seen.addr,
-                    attempt,
-                });
                 let _ = sh.reports.send(Report::Registered {
                     peer_id,
                     attempt,
