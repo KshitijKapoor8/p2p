@@ -10,9 +10,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 n=${1:?usage: up.sh <n_nodes>}
 trap 'echo "up.sh failed; tearing down" >&2; "$here/down.sh"' ERR
 "$here/down.sh" >/dev/null 2>&1 || true
-for m in veth sch_netem sch_tbf; do
-  [[ -d /sys/module/$m ]] || { echo "kernel module $m not loaded (run: sudo modprobe veth sch_netem sch_tbf)" >&2; exit 1; }
-done
 ip netns add p2ps-rt
 ip -n p2ps-rt link add br0 type bridge
 ip -n p2ps-rt link set br0 up

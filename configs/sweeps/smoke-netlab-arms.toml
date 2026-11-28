@@ -1,0 +1,8 @@
+# Netlab smoke across arms (sanity): 4 arms x {0, 2}% x 80 ms x 1 seed, 30 s.
+base = "configs/smoke-netlab.toml"
+name = "smoke-netlab-arms"
+transports = ["quic-multi", "quic-multi-rr", "quic-single", "tcp"]
+loss_pct = [0.0, 2.0]
+rtt_ms = [80]
+burst = ["random"]
+seeds = [1]

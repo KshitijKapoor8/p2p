@@ -106,6 +106,29 @@ impl RunConfig {
 }
 
 impl NetConfig {
+    /// Apply this run's link conditions (netlab only), seeding netem with the run seed so the
+    /// paired arms of a seed see identical per-qdisc loss PRNG streams. Returns the script output.
+    pub fn shape(&self, seed: u64) -> Result<String> {
+        let out = std::process::Command::new("netlab/shape.sh")
+            .args([
+                self.rtt_ms.to_string(),
+                self.loss_pct.to_string(),
+                self.burst.clone(),
+                self.up_mbps.to_string(),
+                self.down_mbps.to_string(),
+                self.src_up_mbps.to_string(),
+                (seed % 1_000_000).to_string(),
+            ])
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "netlab/shape.sh failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
     pub fn netns_for(&self, id: usize) -> Option<String> {
         (self.mode == "netlab").then(|| format!("p2ps-n{id}"))
     }
@@ -266,19 +289,6 @@ pub fn sweep(
         for &loss in &sc.loss_pct {
             for &rtt in &sc.rtt_ms {
                 for burst in &sc.burst {
-                    if base.net.mode == "netlab" {
-                        let st = std::process::Command::new("netlab/shape.sh")
-                            .args([rtt.to_string(), loss.to_string(), burst.clone()])
-                            .args([
-                                base.net.up_mbps.to_string(),
-                                base.net.down_mbps.to_string(),
-                                base.net.src_up_mbps.to_string(),
-                            ])
-                            .status()?;
-                        if !st.success() {
-                            bail!("netlab/shape.sh failed for rtt={rtt} loss={loss} {burst}");
-                        }
-                    }
                     for t in &sc.transports {
                         i += 1;
                         let mut rc = base.clone();

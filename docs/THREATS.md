@@ -13,7 +13,7 @@ Each threat below gives its mitigation and the residual risk that remains after 
    - *Mitigation:* per-run CPU is recorded, and any run above 80% is INVALID. Runs execute serially.
    - *Residual:* scheduler jitter, below what netem resolves.
 4. **netem artefacts.** Jitter causes reordering, so it is off by default. Qdiscs placed in the sender's own netns would let kernel TCP sense local drops and backpressure (TSQ, local congestion signals) that UDP/QUIC cannot. All netem and tbf qdiscs therefore sit in socket-free access netns (`p2ps-m<i>`), so both transports see identical, purely in-network loss and queueing. Measured loss is checked against the configured value in every run.
-5. **netem randomness is not seedable.** Paired runs share the graph, the chunk trace and the join times, but not the exact loss pattern. Pairing therefore reduces variance without eliminating it; more repetitions compensate.
+5. **netem loss pattern pairing is approximate.** netem is seeded per qdisc from the run seed (kernel 6.18 supports `seed`), so paired arms draw the same loss PRNG stream per qdisc. The arms send different packet sequences, though, so the same draw sequence hits different packets. Pairing reduces variance but does not equalise exact losses; more repetitions compensate.
 6. **Application parameter choices.**
    - `max_inflight_per_neighbor`, `req_timeout`, Δ and the scheduler all shape how much HoL can matter. With 1 in flight there is no inter-chunk HoL at all.
    - *Mitigation:* these are swept in secondary sweeps. The defaults are fixed before the data is seen (DESIGN §7).

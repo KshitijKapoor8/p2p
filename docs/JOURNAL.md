@@ -73,3 +73,8 @@
   - **B5**: tbf latency changed from 500 ms to 100 ms; THREATS #17.
   - **B4** (shaping and loss check not validated): OPEN. This needs the real testbed after the reboot. It is the first task next session (PLAN).
   - The 10 non-blocking items are tracked in the review file.
+
+## 2026-11-27 (post-reboot): Rootless netlab works; netem is seedable
+- Kernel 6.18.65. `sch_netem` and `sch_tbf` **autoload from inside an unprivileged user namespace**, so the whole testbed runs without sudo through `netlab/session.sh`. The module pre-check in `up.sh` was removed.
+- First check: 3 nodes, 20 ms / 2%. Ping RTT min 20.03 ms, avg 21.09 ms. Node netns sysctls read back cubic / ssai 0 / ecn 0 / rmem_max = wmem_max = 4 MiB. Teardown is clean.
+- **netem on this kernel takes a `seed`.** Shaping now happens per run inside the harness, not per sweep cell. Each qdisc's seed is `seed·1000 + 2·node + dir`, so the paired arms of a seed see identical per-qdisc loss PRNG streams. *Caveat:* the arms send different packet sequences, so the same PRNG stream means the same loss pattern by packet index, not the same packets. Pairing gets tighter but is not perfect. THREATS #5 has been updated.

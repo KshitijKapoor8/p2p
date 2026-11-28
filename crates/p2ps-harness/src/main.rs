@@ -160,6 +160,10 @@ fn run(rc: &RunConfig, config_path: &Path, out: &Path) -> Result<PathBuf> {
 
     let exe = std::env::current_exe()?;
     let netlab = rc.net.mode == "netlab";
+    if netlab {
+        let msg = rc.net.shape(rc.seed)?;
+        std::fs::write(dir.join("shape.txt"), &msg)?;
+    }
     let q_before = netlab.then(|| manifest::snapshot_qdiscs(n));
     let cpu = manifest::CpuSampler::start();
     let mut children = Vec::new();
