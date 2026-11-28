@@ -3,6 +3,8 @@
 #   P2PS_NAT="1:eim 2:eim 3:edm 4:edm 5:eim-eif 6:eim-adf" netlab/session.sh 7 netlab/punch-matrix.sh <bin> <out_dir> <attempts> <transports...>
 # Rendezvous on public node 0. Each NAT pair x transport: fresh rendezvous, passive target + initiator,
 # <attempts> attempts each from fresh ports (fresh NAT mappings). Path: 80 ms RTT, PUNCH_LOSS% loss (default 0).
+# NAT labels come from P2PS_NAT ("<node>:<type> ..."); the default is the map above. PAIRS overrides
+# the pair list. The manifest records the punch tie-break rule ("tiebreak": "v2", DESIGN §7).
 # RELAY=1: peers fall back to the rendezvous's relay after a failed punch (--relay); the rendezvous
 # prints one "relayed" JSON line per relay session (byte accounting) when it ends or on SIGTERM.
 set -euo pipefail
@@ -13,7 +15,7 @@ python3 - "$out/manifest.json" "$bin" "$n" "$*" <<'PY'
 import hashlib, json, os, subprocess, sys, time
 out, b, n, ts = sys.argv[1:]
 g = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout.strip()
-json.dump({"kind": "punch-matrix", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+json.dump({"kind": "punch-matrix", "tiebreak": "v2", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "git_sha": g("git", "rev-parse", "HEAD"), "git_dirty": bool(g("git", "status", "--porcelain", "--", "crates", "netlab")),
            "bin": b, "bin_sha256": hashlib.sha256(open(b, "rb").read()).hexdigest(),
            "attempts": int(n), "transports": ts.split(), "nat": os.environ.get("P2PS_NAT", ""),
@@ -26,9 +28,15 @@ tls=$(mktemp -d)
 # Optional path loss via PUNCH_LOSS (percent, random), default 0.
 netlab/shape.sh 80 "${PUNCH_LOSS:-0}" random 100 100 100 1 >/dev/null
 relay=(); [[ "${RELAY:-0}" == 1 ]] && relay=(--relay)
-declare -A lab=([1]=eim [2]=eim [3]=edm [4]=edm [5]=eim-eif [6]=eim-adf)
+# Node -> NAT label, parsed from P2PS_NAT (the same map session.sh applies).
+declare -A lab=()
+for e in ${P2PS_NAT:-1:eim 2:eim 3:edm 4:edm 5:eim-eif 6:eim-adf}; do lab[${e%%:*}]=${e#*:}; done
 # Cone-symmetric pairs run in both directions (review m75 B5). PAIRS overrides.
 pairs="${PAIRS:-1,2 1,5 1,6 1,3 3,1 3,4 5,3 3,5 6,3 3,6}"
+for p in $pairs; do
+  a=${p%,*} b=${p#*,}
+  [[ -n "${lab[$a]:-}" && -n "${lab[$b]:-}" ]] || { echo "pair $p: node not in P2PS_NAT" >&2; exit 1; }
+done
 for t in "$@"; do for p in $pairs; do
   a=${p%,*} b=${p#*,}; np="${lab[$a]}/${lab[$b]}"; tag="${t}_${lab[$a]}-${lab[$b]}_n${a}n${b}"
   ip netns exec p2ps-n0 "$bin" punch --role rendezvous --transport "$t" --tls-dir "$tls" \
