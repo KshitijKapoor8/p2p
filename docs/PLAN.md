@@ -64,5 +64,12 @@ Parallel worktrees, one `rust-implementer` each. Wave 1 is independent; wave 2 d
 ## M125 (optional)
 Run the same harness on ≥ 3 cloud regions (with no netem) and compare against emulation cells with matched RTT and loss.
 
+## Next session (after reboot): first tasks, in order
+1. Load modules (`sudo modprobe veth sch_netem sch_tbf`), then run `netlab/session.sh 11 netlab/verify.sh` (netlab-engineer).
+2. **Close review B4.** Run a calibration matrix of loss {0, 2, 5}% × {random, GE}. In each cell, measure one-way loss with a UDP probe, the GE burst-length distribution, RTT, and how tbf drops are accounted in the parent netem counter. Fix `LossCheck` if needed, and write the calibration to `docs/JOURNAL.md`.
+3. Close B1 leftovers (getsockopt buffer readback) and the non-blocking items in `docs/reviews/m75-pre.md`.
+4. Run a netlab smoke run (all arms, 0% / 20 ms), then the mini-sweep (4 arms × 3 loss × 5 seeds × ~130 s ≈ 2.2 h; run in the background).
+5. NAT netns and UDP punching (to finish M75), followed by the M75 review and the `m75` tag.
+
 ## This session's budget (~2–3 h total)
 Phase 0 takes about 45 min, followed by the interface freeze and M75 waves 1–3 plus a smoke plot. NAT punching, TCP and the sweeps are expected to carry over to the next session.

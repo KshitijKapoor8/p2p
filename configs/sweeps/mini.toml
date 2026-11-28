@@ -1,7 +1,7 @@
-# Budget mini-sweep (exploratory, PLAN M100): 3 arms x loss {0,2,5}% x RTT 80 ms x random x 5 seeds.
+# Mini-sweep (exploratory; cannot test H2, see JOURNAL): 4 arms x loss {0,2,5}% x RTT 80 ms x random x 5 seeds, 120 s streams.
 base = "configs/base-netlab.toml"
 name = "mini"
-transports = ["quic-multi", "quic-single", "tcp"]
+transports = ["quic-multi", "quic-multi-rr", "quic-single", "tcp"]
 loss_pct = [0.0, 2.0, 5.0]
 rtt_ms = [80]
 burst = ["random"]

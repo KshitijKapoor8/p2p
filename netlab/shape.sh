@@ -21,7 +21,7 @@ apply() { # ns dev rate_mbps
   local ns=$1 dev=$2 rate=$3
   ip netns exec "$ns" tc qdisc del dev "$dev" root 2>/dev/null || true
   ip netns exec "$ns" tc qdisc add dev "$dev" root handle 1: netem delay "${d}ms" "${lossarg[@]}" limit 100000
-  ip netns exec "$ns" tc qdisc add dev "$dev" parent 1: handle 10: tbf rate "${rate}mbit" burst 32kb latency 500ms
+  ip netns exec "$ns" tc qdisc add dev "$dev" parent 1: handle 10: tbf rate "${rate}mbit" burst 32kb latency 100ms
 }
 for ns in $(ip netns list | awk '{print $1}' | grep '^p2ps-n'); do
   i=${ns#p2ps-n}

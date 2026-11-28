@@ -122,6 +122,8 @@ pub struct Manifest {
     pub cpu: CpuStats,
     pub exits: Vec<(String, i32)>,
     pub loss_check: Option<LossCheck>,
+    /// (netns, "cc ssai ecn rmem_max wmem_max") per node; netlab mode only.
+    pub node_sysctls: Vec<(String, String)>,
     pub invalid_reasons: Vec<String>,
 }
 
@@ -160,6 +162,19 @@ impl Manifest {
         if let Some(r) = loss_check.as_ref().and_then(|l| l.invalid_reason()) {
             invalid.push(r);
         }
+        let node_sysctls = if rc.net.mode == "netlab" {
+            node_sysctls(join.len())
+        } else {
+            vec![]
+        };
+        let want_cc = if rc.transport_params.cc == "bbr" { "bbr" } else { "cubic" };
+        for (ns, v) in &node_sysctls {
+            let f: Vec<&str> = v.split_whitespace().collect();
+            let mx = (rc.transport_params.sock_buf as u64).to_string();
+            if f.len() != 5 || f[0] != want_cc || f[1] != "0" || f[2] != "0" || f[3].parse::<u64>().unwrap_or(0) < mx.parse().unwrap() || f[4].parse::<u64>().unwrap_or(0) < mx.parse().unwrap() {
+                invalid.push(format!("{ns} sysctl mismatch: {v}"));
+            }
+        }
         if rc.net.mode == "loopback" {
             invalid.push("loopback mode: sanity only, no network emulation".into());
         }
@@ -190,6 +205,7 @@ impl Manifest {
             cpu,
             exits,
             loss_check,
+            node_sysctls,
             invalid_reasons: invalid,
         })
     }
@@ -203,6 +219,29 @@ pub struct QdiscCounters {
     pub netem_sent_pkts: u64,
     pub netem_dropped: u64,
     pub tbf_dropped: u64,
+    /// Raw `tc -s qdisc show` text (records the exact netem/tbf parameters applied).
+    pub raw: String,
+}
+
+/// Per-node readback of fairness-relevant sysctls from inside each node netns.
+pub fn node_sysctls(n: usize) -> Vec<(String, String)> {
+    (0..n)
+        .map(|i| {
+            let ns = format!("p2ps-n{i}");
+            let v = sh(
+                "ip",
+                &[
+                    "netns", "exec", &ns, "sysctl", "-n",
+                    "net.ipv4.tcp_congestion_control",
+                    "net.ipv4.tcp_slow_start_after_idle",
+                    "net.ipv4.tcp_ecn",
+                    "net.core.rmem_max",
+                    "net.core.wmem_max",
+                ],
+            );
+            (ns, v.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+        .collect()
 }
 
 /// Parse `tc -s qdisc show` output: (netem sent pkts, netem dropped, tbf dropped).
@@ -254,6 +293,7 @@ pub fn snapshot_qdiscs(n: usize) -> Vec<QdiscCounters> {
                 netem_sent_pkts: s,
                 netem_dropped: d,
                 tbf_dropped: t,
+                raw: out,
             });
         }
     }

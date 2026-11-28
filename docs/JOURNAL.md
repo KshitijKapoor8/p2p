@@ -59,3 +59,17 @@
 ## 2026-11-27: Provenance and integrity fixes in the harness
 - **Build SHA.** `git_sha` and `git_dirty` were read at run end, so a long sweep running an older binary would have been labelled with a newer commit. They are now embedded at build time via `build.rs`. The loopback sanity runs made before this fix carry the run-time SHA; they are sanity-only, which is acceptable.
 - **Measured-loss check implemented** (DESIGN §8 INVALID criterion). Per run, the harness snapshots `tc -s qdisc` for every access port before and after, pools netem drops over offered packets, converts to path loss as 1−(1−link)², and flags the run INVALID if this is more than 30% off the configured value. **To verify after reboot:** whether tbf child drops are also counted in the parent netem `dropped` counter; the code currently assumes they are and subtracts them.
+
+## 2026-11-27: Loopback sanity sweep; pre-M75 methodology review
+- **Sanity sweep** (`results/smoke-loopback-arms`; 3 arms × 2 seeds, 30 s, N=10, loopback without emulation; INVALID by design, sanity only):
+  - Every arm reaches on-time 1.000 with 0 stalls.
+  - Within a seed, e2e percentiles are identical across arms to the millisecond (s1: p50 1.963 s, p99 2.773 s), so pairing reproduces graph, joins and trace exactly.
+  - Handshake p50: TCP+TLS ≈ 0.50 ms vs QUIC ≈ 0.58 ms on loopback. RTT ≈ 0 here, so this reflects CPU cost, not round trips.
+  - Peak CPU ≤ 24%.
+- **Review `docs/reviews/m75-pre.md`: 5 blocking issues.** Actions:
+  - **B1** (sysctls read from the wrong netns; manifest incomplete): fixed partly. The manifest now reads back cc/ssai/ecn/rmem_max/wmem_max per node netns, marks a run INVALID on mismatch, and stores raw `tc -s qdisc` text. Still open: socket buffer sizes read back via getsockopt.
+  - **B2** (priority confounded with multiplexing): quic-multi-rr added to the mini-sweep; THREATS #16.
+  - **B3** (30 s too short for the ±2 pp test of H2): netlab base raised to `stream_s=120`. Per peer that gives ≈ 120 − 5 (warmup) − 9 (Δ+tail) ≈ 106 counted chunks. Even so, 5 seeds cannot support the H2 equivalence test; **the mini-sweep is declared exploratory and cannot test H2**. H2 is tested only in the full sweep with ≥ 10 seeds, preceded by a power and precision check on mini-sweep variance.
+  - **B5**: tbf latency changed from 500 ms to 100 ms; THREATS #17.
+  - **B4** (shaping and loss check not validated): OPEN. This needs the real testbed after the reboot. It is the first task next session (PLAN).
+  - The 10 non-blocking items are tracked in the review file.

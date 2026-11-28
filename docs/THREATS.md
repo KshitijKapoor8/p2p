@@ -32,3 +32,5 @@ Each threat below gives its mitigation and the residual risk that remains after 
 ## Statistical conclusion validity
 14. **The budget session uses only 5 repetitions per cell.** Those CIs are wide, so mini-sweep results are exploratory. Confirmatory claims for H1–H3 need the full sweep with ≥ 10 repetitions.
 15. **Multiple comparisons across many cells.** Results are reported as effect sizes with CIs rather than counts of significant cells. The H1 trend test uses a single regression.
+16. **Prioritisation confounded with multiplexing** (review m75-pre B2). QUIC-multi gives chunk streams deadline priority and lets the control stream preempt data. TCP and QUIC-single are strictly FIFO. *Mitigation:* QUIC-multi-RR (equal priority for all streams) is in the mini-sweep. Results report `multi − rr` (the effect of priority) separately from `rr − single` (the effect of multiplexing alone).
+17. **Bottleneck queue size interacts with pacing** (B5). Unpaced Linux TCP bursts into the tbf queue, while quinn paces. tbf latency is capped at 100 ms, and tbf drops are recorded per run.
