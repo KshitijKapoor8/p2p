@@ -101,3 +101,54 @@
   - Evidence: one qdisc showed 26 drops out of 5132 packets at a configured 1.005% per qdisc (about 51 expected). `ethtool -k v1` showed `tx-udp-segmentation: on`.
 - **Fix.** `up.sh` now disables `tx-udp-segmentation` and fails loudly if any segmentation or GRO offload stays on (previously a silent `|| true`). Verified: `tx-udp-segmentation: off` on node and access veths.
 - **Data status.** The QUIC runs of this smoke are INVALID; they are kept on disk and flagged. Had the loss check not existed, every QUIC arm would have faced a different loss process than TCP. This would have **biased H1 in an unknown direction**: fewer loss events, but burstier ones. That justifies the integrity check (review B4/N9).
+
+## 2026-11-27: netlab calibration (review B4)
+- **Setup.** 3 nodes, rootless `session.sh`, kernel 6.18.65, iproute2 7.3.0. One-way UDP probe `netlab/probe.py` from n1 to n2. Each probe packet carries its seq and a CLOCK_MONOTONIC send time. The path crosses netem+tbf on m1/b1 (upload, 4 Mbps) and on m2/a2 (download, 20 Mbps), so 2 netem qdiscs. Probe: 1200 B UDP payload at 200 pps (≈ 2 Mbps, below the 4 Mbps bottleneck), seeded `shape.sh`, one isolated session per cell, cells run in parallel.
+  - Calibration-only "quiet" mode: IPv6 disabled in all p2ps netns and static ARP between n1 and n2, so netem PRNG draws map onto probe packets. Even so, 0–3 unidentified non-probe frames per qdisc per run remained.
+  - Receiver UDP `RcvbufErrors` delta was 0 in every cell, so no loss happened at the receiver socket. Reordering was 0 in every cell.
+  - Wilson CIs assume independent losses. The batch-means CI (50 batches) is the honest one for GE.
+- **Loss and delay matrix** (RTT 80 ms; configured one-way delay = 40 ms):
+
+  | cell | cfg path loss | pkts | measured one-way loss | Wilson 95% | batch-means 95% | rel. err | mean burst | OWD min / p50 / p99 (ms) |
+  |---|---|---|---|---|---|---|---|---|
+  | random 0% | 0 | 50000 | 0.000% | [0.000, 0.008]% | – | – | – | 40.014 / 40.024 / 40.045 |
+  | random 2% | 2% | 50000 | 2.028% | [1.908, 2.155]% | [1.923, 2.133]% | +1.4% | 1.012 | 40.014 / 40.025 / 40.045 |
+  | random 5% | 5% | 50000 | 5.008% | [4.820, 5.203]% | [4.787, 5.229]% | +0.2% | 1.055 | 40.014 / 40.025 / 40.042 |
+  | GE 2% | 2% | 50000 | 2.000% | [1.881, 2.126]% | [1.752, 2.248]% | +0.0% | 4.348 (230 bursts) | 40.014 / 40.024 / 40.041 |
+  | GE 5% | 5% | 50000 | 5.006% | [4.818, 5.201]% | [4.556, 5.456]% | +0.1% | 3.942 (635 bursts) | 40.014 / 40.025 / 40.042 |
+
+  GE 0% is the same qdisc configuration as random 0% (shape.sh emits no loss argument), so it was not run separately. Per-qdisc own netem loss (configured `p_link` = 1.0051% / 2.5321%):
+  - random 2%: b1 1.008%, a2 1.030%.
+  - random 5%: b1 2.520%, a2 2.552%.
+  - GE 2%: b1 1.116%, a2 0.894%.
+  - GE 5%: b1 2.434%, a2 2.636%.
+
+  GE per-link spread is wider, as expected for correlated loss. The GE burst-length histogram tracks the geometric distribution with r = 25%: GE 5% gives P(1..4) = 0.255 / 0.181 / 0.146 / 0.110 against 0.250 / 0.188 / 0.141 / 0.105. A path-level mean slightly above 4 is expected, because bursts from the two qdiscs occasionally merge.
+- **RTT check** (0% loss, 50000 pkts): at RTT 20 ms, OWD min/p50/p99 = 10.013 / 10.025 / 10.041 ms; at RTT 200 ms, 100.014 / 100.025 / 100.044 ms. OWD ≈ RTT/2 + 0.025 ms in all cells, so the implied min RTT is within 0.03 ms of the configured value (review asked for ±2 ms).
+- **Verdict on review B4 (a), (b).** All loss cells are within ±3.5% relative of the configured p (±10% asked). The GE mean burst is 3.9–4.3, against a target of 4. The `shape.sh` loss formula `p_link = 1−sqrt(1−p)` and the GE parameterisation are **confirmed**. No shape.sh change is needed.
+- **Seed determinism** (20000 pkts per run):
+  - Same seed (7) twice gives identical per-qdisc drop counts: random 2% b1 216 / a2 191 in both runs; GE 5% b1 521 / a2 514 in both runs. Same total loss (407 and 1035 lost).
+  - The lost-index sets are **not identical**: Jaccard 0.32 (random) and 0.44 (GE). The patterns are the same up to a 1–3 packet index offset per qdisc. Example: the first lost seqs are 82, 160, 333, 409 in one run and 81, 159, 333, 408 in the other. One stream is shifted by 1 because the 1–3 non-probe frames consumed PRNG draws at different positions.
+  - A different seed (8) overlaps only at chance level: 9 common losses out of about 410, against ≈ 8 expected for independent patterns.
+  - **Conclusion.** The seed fixes the per-qdisc PRNG draw sequence exactly. The mapping from draws to packets shifts with any foreign traffic. This reinforces the THREATS #5 caveat: pairing gives the same loss *process realisation*, not the same lost packets.
+- **tbf accounting** (review B4 (c)). Drove 1200 B at 800 pps (7.7 Mbps) into the 4 Mbps upload, 20000 pkts. Real counters:
+  - 0% netem loss: b1 netem `Sent 10157 pkt (dropped 9844)`, tbf `Sent 10157 pkt (dropped 9844)`. The probe measured 9844 / 20000 lost (49.22%).
+  - 5% path loss: b1 netem `Sent 10157 pkt (dropped 9844)`, tbf `dropped 9339`, so own netem drops = 505. a2 netem `Sent 9846 pkt (dropped 313)`, no tbf drops.
+  - **Kernel fact 1.** tbf child drops ARE counted in the parent netem `dropped`. The assumption in `LossCheck` was right.
+  - **Kernel fact 2.** netem `Sent pkt` EXCLUDES packets later dropped by the child tbf, because netem counts at dequeue from the child. Offered to netem = `Sent + dropped` = 20001 (20000 probe packets + 1 non-probe frame).
+  - **Bug in `LossCheck::compute` (fixed).** The denominator was `Sent + (dropped − tbf)`, which omits tbf drops. In the 5% overflow cell this reported link loss 505 / 10662 = **4.74%**, against configured 2.53% and true 505 / 20001 = 2.525%. Any run with heavy tbf drops would have overstated its netem loss and could have been spuriously flagged INVALID.
+  - Fix: offered = Σ(`Sent` + `dropped`), loss = Σ(`dropped` − tbf `dropped`) / offered. Unit test `real_kernel_tbf_drops_are_in_parent_netem_dropped` uses the pasted real tc output. Runs analysed with the old binary are not re-labelled automatically; re-derive their loss from the raw tc text stored in each manifest.
+- **GSO counter semantics** (confirming the smoke-run diagnosis above). In a calibration session with `tx-udp-segmentation` re-enabled on v1 only, I sent 1000 `UDP_SEGMENT` sends of 12000 B (10 × 1200 B segments) at 20% per-qdisc netem loss.
+  - v1 tx = a1 rx = 1000 skbs.
+  - b1 netem: `Sent 10122300 bytes 8150 pkt (dropped 186)`.
+  - Reconciliation: (1001 − 186) skbs × 10 = 8150 segments (plus 1 non-probe frame offered). So **`Sent pkt` counts GSO segments while `dropped` counts skbs, and netem drops a whole GSO skb as one unit.**
+  - b1's xmit segments the skb, so a2 then saw segments: 1664 / 8152 dropped (20.4%).
+  - At 0% loss the counters were `Sent 10001 pkt`, with 10000 datagrams received.
+  - Caveat: a first, non-quiet attempt at the same test (IPv6 and dynamic ARP left on, 3 pings) did not reconcile: `Sent 7508 pkt (dropped 172)`, about 78 skbs short. It is unexplained and was not chased, because the quiet rerun reconciled exactly and up.sh now forbids UDP GSO on the path.
+- **Finding, not fixed: the tbf queue bound is larger than "latency 100ms" suggests.** In the overflow cells, OWD p50 was 203.3 ms against a 40 ms base, so the standing queue at the 4 Mbps tbf was ≈ 163 ms.
+  - iproute2 sets the tbf `limit = rate·latency + burst`, which is 50000 + 32768 B = 82768 B. At 4 Mbps that is 165.5 ms of queue. The worst-case queue is therefore `latency + burst/rate`: ≈ 165 ms at 4 Mbps, ≈ 133 ms at 8 Mbps and ≈ 113 ms at 20 Mbps, not ≤ 100 ms as THREATS #17 and the B5 fix state.
+  - Proposed fix: pass an explicit byte `limit` (e.g. `limit $((rate_bps/8 * 100/1000))`, i.e. 100 ms at line rate, with burst kept separate), or set `latency` to (100 ms − burst/rate). Then update THREATS #17.
+  - **Left unchanged**, because shape.sh is invoked per run by the harness while a smoke sweep is in progress. Changing it now would mix two queue sizes in one sweep. This needs an architect / methodology decision.
+- **verify.sh rewritten** (review B4 (d)). It runs the one-way probe for random 0/2/5% at 80 ms, 5000 pkts each, prints a PASS/FAIL table, and writes per-cell JSON to `results/netlab-verify/`. PASS criteria: loss within ±30% relative (< 0.1% when p = 0), p50 OWD within ±10% of RTT/2, receiver RcvbufErrors = 0. The exit status is non-zero on any FAIL.
+  - First run: 0.000% / 1.860% / 4.780% measured, OWD p50 40.022–40.023 ms, ALL PASS.
+  - Not done: harness manifests do not yet embed the verify JSON. That needs a harness change outside the LossCheck scope.
