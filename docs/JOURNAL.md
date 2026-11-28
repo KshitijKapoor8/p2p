@@ -546,3 +546,20 @@ The review found 6 BLOCKING and 16 non-blocking items. **Earlier entries are cor
   - The new spec fields are inert in flat runs (`rdv: null`, `edges: []`).
   - Only `conn_down` counts differ (1–5). All of them fall within 4 ms after `end_ns`: teardown races between nodes closing, present in the base build too.
 - **Preflight.** A session whose gateways do not match the config (`2:eim` against `2 = "edm"`), or one without `P2PS_RELAY=1`, aborts before writing anything (0 paths created).
+
+## 2026-11-28: Merged NAT streaming runs. Two consequences for earlier data
+- **Merged:** the 14 commits (establish_edges, run_established, the [nat] config, P2PS_RELAY, smoke configs, and three bug fixes).
+  - Netlab smoke (`results/nat-smoke-v2`, built clean at 2780dc3): all 3 arms valid with on-time 1.0, the same edge methods in every arm, and no relay drops.
+  - That smoke has not been reproduced on main yet.
+- **1. Provenance: `git_dirty` was always false until 2780dc3** (build.rs ran its git pathspecs in the package dir).
+  - **Every manifest so far, including all mini-sweep runs, proves only `git_sha`, not a clean tree.**
+  - The mini-sweep binary was built at 87ad37e. I believe the tree was clean at the time, since the sweep was started right after a commit, but that is my recollection, not evidence.
+  - The mini-sweep is therefore labelled "provenance: sha only" in RESULTS. The full sweep will be built from a clean, verified tree.
+- **2. H4: punch success depends on id order** (implementer finding, not yet changed).
+  - The lower id keeps its own dial and adopts an accepted connection only if that dial *fails*. Toward an EDM peer, the lower id's dial is silently dropped and stays pending until the deadline. So the pair falls back to the relay even though the EDM side's dial got through.
+  - In the H4 matrix the EDM node (3) always had the *lower* id in eim-eif/edm and eim-adf/edm. Those pairs "punched" partly **because of** id order. With the reverse order (public 0 ↔ EDM 2/3 in the smoke), the same class needed the relay.
+  - **The H4 cone–symmetric results therefore reflect our tie-break rule as well as NAT behaviour.** This is not a property of TCP vs QUIC (both arms behave identically), but the reported "punchable" set is protocol-dependent.
+  - Fix (architect-gated): while the own dial is pending, adopt the accepted connection after a short grace. Then rerun H4 with both id orders. The new punch-matrix PAIRS default already includes both directions.
+- **3. M7 in NAT runs:** about 2% of control messages are sent before the receiver joins and sit queued for up to 2.5 s. They dominate p99 and mask the arm difference: quic-multi p99 770 → 154 ms and tcp 797 → 521 ms when those messages are excluded.
+  - **Decision:** M7 counts only messages with `sent_ns` ≥ receiver join + warm-up. This already follows from the B1 steady-state rule, but metrics.py checks the *receive* time. Changing it to the send time is an analysis-only change, applied next.
+- The PLAN is updated accordingly.
