@@ -23,6 +23,10 @@
 # (and force a remap of) the node's later outbound mapping.
 # NAT mode also gives node 0 (public, never NATed) a second address 10.0.1.10/16 on v0 for the
 # RFC 5780-style reflector (netlab/natprobe.py). P2PS_NAT unset or empty = flat topology, unchanged.
+#
+# P2PS_RELAY=1 (NAT streaming runs, opt-in, independent of P2PS_NAT) adds the rendezvous/relay node
+#   p2ps-relay [vr 10.0.2.250/16] ==veth== [cr] p2ps-rt/br0   (no access netns, no qdisc)
+# with the endpoint sysctls (cubic, ssai 0, ecn 0, rmem/wmem_max >= 4 MiB) and offloads off.
 # Idempotent: tears down any previous p2ps- state first. Cleans up on failure.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -44,6 +48,12 @@ if ((${#nat[@]} > 0 && n > 200)); then
   echo "up.sh: NAT mode needs n <= 200 (10.0.1.10 is the reflector's second address)" >&2
   exit 2
 fi
+offloads_off() { # <netns> <dev>: no TSO/GSO/GRO/UDP-GSO, and fail loudly if any stays on
+  ip netns exec "$1" ethtool -K "$2" tso off gso off gro off tx-udp-segmentation off >/dev/null
+  if ip netns exec "$1" ethtool -k "$2" | grep -Eq '^(tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload|tx-udp-segmentation): on'; then
+    echo "offload still on for $2 in $1" >&2; exit 1
+  fi
+}
 trap 'echo "up.sh failed; tearing down" >&2; "$here/down.sh"' ERR
 "$here/down.sh" >/dev/null 2>&1 || true
 ip netns add p2ps-rt
@@ -141,15 +151,38 @@ for ((i = 0; i < n; i++)); do
   # super-packets reach netem unsegmented and are dropped as a unit (correlated loss for QUIC only).
   # In NAT mode this includes the gateway's two veth ends (l<i>, w<i>).
   for x in "${offl[@]}"; do
-    set -- $x
-    ip netns exec "$1" ethtool -K "$2" tso off gso off gro off tx-udp-segmentation off >/dev/null
-    if ip netns exec "$1" ethtool -k "$2" | grep -Eq '^(tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload|tx-udp-segmentation): on'; then
-      echo "offload still on for $2 in $1" >&2; exit 1
-    fi
+    offloads_off $x
   done
 done
+# P2PS_RELAY=1 (NAT streaming runs, DESIGN §9): rendezvous + relay node p2ps-relay, 10.0.2.250/16,
+# attached DIRECTLY to br0 (veth vr <-> cr) with no access netns and no qdisc: a relayed path then
+# crosses the same two shaped access links as a direct one, and relay traffic never shares the
+# source's uplink. Same sysctls and offload rules as the endpoint netns.
+relay=""
+if [[ ${P2PS_RELAY:-0} == 1 ]]; then
+  ip netns add p2ps-relay
+  ip link add vr netns p2ps-relay type veth peer name cr netns p2ps-rt
+  ip -n p2ps-rt link set cr master br0 up mtu 1500
+  ip -n p2ps-relay addr add 10.0.2.250/16 dev vr
+  ip -n p2ps-relay link set vr up mtu 1500
+  ip -n p2ps-relay link set lo up
+  ip netns exec p2ps-relay sysctl -qw net.ipv4.tcp_congestion_control=cubic \
+    net.ipv4.tcp_slow_start_after_idle=0 net.ipv4.tcp_ecn=0
+  for k in rmem_max wmem_max; do
+    if (($(ip netns exec p2ps-relay sysctl -n "net.core.$k") < 4194304)); then
+      ip netns exec p2ps-relay sysctl -qw "net.core.$k=4194304" || true
+    fi
+    v=$(ip netns exec p2ps-relay sysctl -n "net.core.$k")
+    if ((v < 4194304)); then
+      echo "net.core.$k = $v < 4 MiB in p2ps-relay" >&2; exit 1
+    fi
+  done
+  offloads_off p2ps-relay vr
+  offloads_off p2ps-rt cr
+  relay=", relay 10.0.2.250"
+fi
 if ((${#nat[@]} > 0)); then
-  echo "netlab up: $n nodes, NAT:$(for k in $(printf '%s\n' "${!nat[@]}" | sort -n); do printf ' %s:%s' "$k" "${nat[$k]}"; done)"
+  echo "netlab up: $n nodes, NAT:$(for k in $(printf '%s\n' "${!nat[@]}" | sort -n); do printf ' %s:%s' "$k" "${nat[$k]}"; done)$relay"
 else
-  echo "netlab up: $n nodes"
+  echo "netlab up: $n nodes$relay"
 fi
