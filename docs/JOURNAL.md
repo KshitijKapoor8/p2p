@@ -253,3 +253,9 @@
   - IPv6 is not NATed.
   - The punch success criterion here is the probe's, not M10's QUIC/TCP connection-established criterion.
 - **Harness integration is still to do (M75).** In NAT mode a NATed node's own address is 192.168.i.2, not the 10.0.0.(10+i) that `config.rs` assumes. Its dialable address is the reflexive one learned via the rendezvous.
+
+## 2026-11-27 (late): Stopping point
+- **Merged:** online rendezvous and QUIC punching (loopback-tested). Also NAT emulation, which verified PASS for all labels, with a manual UDP punch matrix matching expectations (EIM-family pairs succeed; edm↔eim(APDF) and edm↔edm fail).
+- **The mini-sweep keeps running unattended** after this session stops. Pre-sweep `verify.sh` was ALL PASS (0 / 1.86 / 4.76% measured for 0 / 2 / 5%; one-way delay 40.02 ms).
+- `netlab/punch-matrix.sh` is committed **untested**. Its release build was interrupted, and it must use a separate `CARGO_TARGET_DIR` so the sweep's binary is not replaced mid-run.
+- No results from the mini-sweep have been analysed yet.

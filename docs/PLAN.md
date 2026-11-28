@@ -64,12 +64,24 @@ Parallel worktrees, one `rust-implementer` each. Wave 1 is independent; wave 2 d
 ## M125 (optional)
 Run the same harness on ≥ 3 cloud regions (with no netem) and compare against emulation cells with matched RTT and loss.
 
-## Next session (after reboot): first tasks, in order
-1. Load modules (`sudo modprobe veth sch_netem sch_tbf`), then run `netlab/session.sh 11 netlab/verify.sh` (netlab-engineer).
-2. **Close review B4.** Run a calibration matrix of loss {0, 2, 5}% × {random, GE}. In each cell, measure one-way loss with a UDP probe, the GE burst-length distribution, RTT, and how tbf drops are accounted in the parent netem counter. Fix `LossCheck` if needed, and write the calibration to `docs/JOURNAL.md`.
-3. Close B1 leftovers (getsockopt buffer readback) and the non-blocking items in `docs/reviews/m75-pre.md`.
-4. Run a netlab smoke run (all arms, 0% / 20 ms), then the mini-sweep (4 arms × 3 loss × 5 seeds × ~130 s ≈ 2.2 h; run in the background).
-5. NAT netns and UDP punching (to finish M75), followed by the M75 review and the `m75` tag.
+## Status at stop (2026-11-27, late)
+Done:
+- Phase 0 complete.
+- All crates implemented, including the rendezvous and QUIC punching.
+- Netlab runs rootless and is calibrated (review B4 closed). NAT emulation is verified for eim, edm, eim-adf and eim-eif.
+- Pre-M75 review: blocking items B1–B5 are closed (B1 by argument), and non-blocking N1–N10 are addressed.
+
+Running unattended: the mini-sweep (`configs/sweeps/mini.toml`, 120 runs, about 4.4 h), followed by stack calibration (`results/mini-calib/calib.jsonl`). Logs are in `results/mini-logs/`.
+- Check progress with `tail results/mini-logs/sweep.txt`.
+- Stop it with `pkill -f "p2ps-harness sweep"`. Completed runs are kept, and session.sh tears down the netns.
+
+## Next session: first tasks, in order
+1. Check `results/mini-logs/` for VERIFY-PASS, SWEEP-EXIT, and CALIB-EXIT. Run `uv run --project analysis analysis/plots.py results/mini`, then the integrity review (experiment-runner).
+2. Add a normalised-load analysis: join `results/mini-calib/calib.jsonl` (per-stack goodput per loss level) so that on-time can be plotted against ρ = bitrate / capacity. Write the exploratory findings for H1 and H3 in `docs/RESULTS.md`, and state that H2 is not testable at n=5.
+3. H4 punch matrix (UDP). Build to a separate target dir: `CARGO_TARGET_DIR=target-punch cargo build --release`. Then run `P2PS_NAT="1:eim 2:eim 3:edm 4:edm 5:eim-eif 6:eim-adf" netlab/session.sh 7 netlab/punch-matrix.sh target-punch/release/p2ps-harness results/h4-punch 20 quic-multi`. **The script is untested.**
+4. Harness NAT integration. NATed nodes have private address 192.168.i.2, so `config.rs` `addr()` must use rendezvous-learned addresses for streaming runs behind NATs. This goes through the architect.
+5. Methodology review for M75, then tag `m75`.
+6. M100: TCP simultaneous open (a manual test already works for eim↔eim), relay fallback, the client–server baseline, and M6.
 
 ## This session's budget (~2–3 h total)
 Phase 0 takes about 45 min, followed by the interface freeze and M75 waves 1–3 plus a smoke plot. NAT punching, TCP and the sweeps are expected to carry over to the next session.
