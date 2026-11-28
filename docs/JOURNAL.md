@@ -55,3 +55,7 @@
 - **What.** The first netlab draft put netem and tbf on the sender's own veth egress, inside the netns holding the TCP or QUIC socket. In that position Linux TCP gets local signals that UDP never sees: TSQ backpressure, and qdisc drop return codes treated as local congestion. Upload shaping would then have been lossless backpressure for TCP but silent drops for QUIC.
 - **Fix.** Each node now has a socket-free access netns `p2ps-m<i>` (an L2 bridge), which holds all qdiscs. *Alternative:* ifb redirect. Rejected: the ifb module isn't loaded either, and the result is harder to reason about.
 - No data had been collected with the old layout.
+
+## 2026-11-27: Provenance and integrity fixes in the harness
+- **Build SHA.** `git_sha` and `git_dirty` were read at run end, so a long sweep running an older binary would have been labelled with a newer commit. They are now embedded at build time via `build.rs`. The loopback sanity runs made before this fix carry the run-time SHA; they are sanity-only, which is acceptable.
+- **Measured-loss check implemented** (DESIGN §8 INVALID criterion). Per run, the harness snapshots `tc -s qdisc` for every access port before and after, pools netem drops over offered packets, converts to path loss as 1−(1−link)², and flags the run INVALID if this is more than 30% off the configured value. **To verify after reboot:** whether tbf child drops are also counted in the parent netem `dropped` counter; the code currently assumes they are and subtracts them.

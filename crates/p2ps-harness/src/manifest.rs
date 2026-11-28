@@ -121,6 +121,7 @@ pub struct Manifest {
     pub graph: Graph,
     pub cpu: CpuStats,
     pub exits: Vec<(String, i32)>,
+    pub loss_check: Option<LossCheck>,
     pub invalid_reasons: Vec<String>,
 }
 
@@ -136,6 +137,7 @@ impl Manifest {
         graph: &Graph,
         cpu: CpuStats,
         exits: Vec<(String, i32)>,
+        loss_check: Option<LossCheck>,
     ) -> Result<Self> {
         let cpu_model = std::fs::read_to_string("/proc/cpuinfo")
             .ok()
@@ -155,12 +157,15 @@ impl Manifest {
                 invalid.push(format!("{n} exited {c}"));
             }
         }
+        if let Some(r) = loss_check.as_ref().and_then(|l| l.invalid_reason()) {
+            invalid.push(r);
+        }
         if rc.net.mode == "loopback" {
             invalid.push("loopback mode: sanity only, no network emulation".into());
         }
         Ok(Self {
-            git_sha: sh("git", &["rev-parse", "HEAD"]),
-            git_dirty: !sh("git", &["status", "--porcelain", "--", "crates", "configs"]).is_empty(),
+            git_sha: env!("P2PS_BUILD_SHA").to_string(),
+            git_dirty: env!("P2PS_BUILD_DIRTY") == "true",
             config_path: config_path.display().to_string(),
             config_sha256: config_sha.to_string(),
             config: rc.clone(),
@@ -184,7 +189,144 @@ impl Manifest {
             graph: graph.clone(),
             cpu,
             exits,
+            loss_check,
             invalid_reasons: invalid,
         })
+    }
+}
+
+/// Raw qdisc counters for one access-link port (netlab mode).
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct QdiscCounters {
+    pub ns: String,
+    pub dev: String,
+    pub netem_sent_pkts: u64,
+    pub netem_dropped: u64,
+    pub tbf_dropped: u64,
+}
+
+/// Parse `tc -s qdisc show` output: (netem sent pkts, netem dropped, tbf dropped).
+pub fn parse_tc_stats(s: &str) -> (u64, u64, u64) {
+    let (mut kind, mut out) = ("", (0, 0, 0));
+    for line in s.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("qdisc ") {
+            kind = if rest.starts_with("netem") {
+                "netem"
+            } else if rest.starts_with("tbf") {
+                "tbf"
+            } else {
+                ""
+            };
+        } else if let Some(rest) = l.strip_prefix("Sent ") {
+            let w: Vec<&str> = rest.split_whitespace().collect();
+            let pkts = w.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let dropped = w
+                .iter()
+                .position(|x| *x == "(dropped")
+                .and_then(|i| w.get(i + 1))
+                .and_then(|x| x.trim_end_matches(',').parse().ok())
+                .unwrap_or(0);
+            match kind {
+                "netem" => {
+                    out.0 = pkts;
+                    out.1 = dropped;
+                }
+                "tbf" => out.2 = dropped,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Snapshot counters of every access-link port for nodes 0..n.
+pub fn snapshot_qdiscs(n: usize) -> Vec<QdiscCounters> {
+    let mut v = Vec::new();
+    for i in 0..n {
+        for dev in [format!("a{i}"), format!("b{i}")] {
+            let ns = format!("p2ps-m{i}");
+            let out = sh("ip", &["netns", "exec", &ns, "tc", "-s", "qdisc", "show", "dev", &dev]);
+            let (s, d, t) = parse_tc_stats(&out);
+            v.push(QdiscCounters {
+                ns,
+                dev,
+                netem_sent_pkts: s,
+                netem_dropped: d,
+                tbf_dropped: t,
+            });
+        }
+    }
+    v
+}
+
+/// Measured vs configured loss for one run (netlab mode).
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct LossCheck {
+    pub configured_path_loss: f64,
+    /// Netem random-loss drops / packets offered, pooled over all ports (tbf drops excluded).
+    pub measured_link_loss: f64,
+    /// 1 - (1 - link)^2: a path crosses two netem qdiscs.
+    pub implied_path_loss: f64,
+    pub packets: u64,
+    pub tbf_dropped: u64,
+    pub before: Vec<QdiscCounters>,
+    pub after: Vec<QdiscCounters>,
+}
+
+impl LossCheck {
+    pub fn compute(configured_pct: f64, before: Vec<QdiscCounters>, after: Vec<QdiscCounters>) -> Self {
+        let (mut sent, mut drop, mut tbf) = (0u64, 0u64, 0u64);
+        for (b, a) in before.iter().zip(&after) {
+            sent += a.netem_sent_pkts.saturating_sub(b.netem_sent_pkts);
+            // NOTE (verify after reboot): assumes child (tbf) drops are also counted in the
+            // parent netem's dropped counter, so they are subtracted here.
+            let td = a.tbf_dropped.saturating_sub(b.tbf_dropped);
+            drop += a.netem_dropped.saturating_sub(b.netem_dropped).saturating_sub(td);
+            tbf += td;
+        }
+        let offered = sent + drop;
+        let link = if offered > 0 { drop as f64 / offered as f64 } else { 0.0 };
+        Self {
+            configured_path_loss: configured_pct / 100.0,
+            measured_link_loss: link,
+            implied_path_loss: 1.0 - (1.0 - link).powi(2),
+            packets: offered,
+            tbf_dropped: tbf,
+            before,
+            after,
+        }
+    }
+
+    /// DESIGN §8: INVALID if measured is outside ±30% (relative) of configured.
+    pub fn invalid_reason(&self) -> Option<String> {
+        let (c, m) = (self.configured_path_loss, self.implied_path_loss);
+        let bad = if c == 0.0 { m > 0.001 } else { (m - c).abs() / c > 0.30 };
+        bad.then(|| format!("measured path loss {m:.4} vs configured {c:.4}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tc_output() {
+        let s = "qdisc netem 1: root refcnt 2 limit 100000 delay 20ms loss 1%\n Sent 150000 bytes 1000 pkt (dropped 12, overlimits 0 requeues 0)\n backlog 0b 0p requeues 0\nqdisc tbf 10: parent 1: rate 4Mbit burst 32Kb lat 500ms\n Sent 140000 bytes 988 pkt (dropped 2, overlimits 5 requeues 0)\n";
+        assert_eq!(parse_tc_stats(s), (1000, 12, 2));
+    }
+
+    #[test]
+    fn loss_check_flags() {
+        let q = |s, d| QdiscCounters {
+            netem_sent_pkts: s,
+            netem_dropped: d,
+            ..Default::default()
+        };
+        let ok = LossCheck::compute(2.0, vec![q(0, 0)], vec![q(99_000, 1_000)]);
+        assert!((ok.implied_path_loss - 0.0199).abs() < 1e-3);
+        assert!(ok.invalid_reason().is_none());
+        let bad = LossCheck::compute(5.0, vec![q(0, 0)], vec![q(99_000, 1_000)]);
+        assert!(bad.invalid_reason().is_some());
     }
 }

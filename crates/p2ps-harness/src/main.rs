@@ -159,6 +159,8 @@ fn run(rc: &RunConfig, config_path: &Path, out: &Path) -> Result<PathBuf> {
     }
 
     let exe = std::env::current_exe()?;
+    let netlab = rc.net.mode == "netlab";
+    let q_before = netlab.then(|| manifest::snapshot_qdiscs(n));
     let cpu = manifest::CpuSampler::start();
     let mut children = Vec::new();
     for (spec, p) in &specs {
@@ -185,6 +187,8 @@ fn run(rc: &RunConfig, config_path: &Path, out: &Path) -> Result<PathBuf> {
         exits.push((name, st.code().unwrap_or(-1)));
     }
     let cpu = cpu.stop();
+    let loss_check = q_before
+        .map(|b| manifest::LossCheck::compute(rc.net.loss_pct, b, manifest::snapshot_qdiscs(n)));
     let m = manifest::Manifest::build(
         rc,
         config_path,
@@ -195,6 +199,7 @@ fn run(rc: &RunConfig, config_path: &Path, out: &Path) -> Result<PathBuf> {
         &graph,
         cpu,
         exits,
+        loss_check,
     )?;
     std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&m)?)?;
     if !m.invalid_reasons.is_empty() {
