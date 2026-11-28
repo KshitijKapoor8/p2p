@@ -217,7 +217,8 @@ def load_run(d: Path, slack_s: float = 0.0) -> RunMetrics:
         tbf_drop_rate=(lc["tbf_dropped"] / lc["packets"]) if (lc := m.get("loss_check")) and lc.get("packets")
         else float("nan"),
     )
-    for f in sorted(d.glob("p*.jsonl")):
+    # Peer event logs only: NAT runs also write p<i>.punch.jsonl (setup-phase attempt reports).
+    for f in sorted(x for x in d.glob("p*.jsonl") if x.name[1:-6].isdigit()):
         evs = load_events(f)
         if not any(e["ev"] == "run_end" for e in evs):
             r.invalid.append(f"{f.stem}: no run_end")
