@@ -206,8 +206,8 @@ Each line looks like `{"t": <ns CLOCK_MONOTONIC>, "node": "p3", "ev": "<type>", 
   - EDM ("symmetric"): `masquerade random,fully-random`.
   - EIM + EIF ("full cone"): explicit `snat` plus static `dnat` of the mapped port, if achievable. Otherwise it is documented as not emulated.
   - Each NAT is verified by a probe (`netlab/natprobe`, an RFC 5780-style test with two rendezvous IPs and two ports) before use. Labels are trusted only after a PASS.
-- **Link conditions:** applied on **both ends of each access veth**.
-  - The peer-side egress is upload and the router-side egress is download. A peer-to-peer packet therefore crosses 2 netem qdiscs.
+- **Link conditions:** applied in a per-node, socket-free access netns `p2ps-m<i>` (an L2 bridge between the node's veth and the core's veth), on both of its egress ports. No qdisc ever sits in a namespace with endpoint sockets (THREATS #4).
+  - The egress toward the core is upload and the egress toward the node is download. A peer-to-peer packet therefore crosses 2 netem qdiscs.
   - For a configured path RTT R and path loss p: each qdisc gets one-way delay R/4, and loss `p_link = 1 − sqrt(1 − p)`, so the end-to-end per-direction loss is p.
   - Jitter is off by default (it reorders under netem).
   - GE bursty loss is `loss gemodel` with parameters chosen so the mean loss equals p and the mean burst length is 4 packets.

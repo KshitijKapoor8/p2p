@@ -50,3 +50,8 @@
 - **MTU.** The implementer pinned `min_mtu = initial_mtu`. Without that, quinn's black-hole detector shrinks packets to 1200 B under netem loss while TCP keeps MSS 1448: an unequal per-packet loss exposure.
 - **Pacing asymmetry accepted.** quinn cannot disable pacing. *Alternative considered:* adding fq pacing to TCP. Rejected for the core sweep because Linux default TCP is the stated baseline. Documented in THREATS #2; possible sensitivity run later with `fq` on TCP.
 - **Equal-priority QUIC streams are round-robined** (`send_fairness`). That is exactly what the QuicMultiRr arm tests.
+
+## 2026-11-27: Testbed fairness bug caught before any data (qdisc placement)
+- **What.** The first netlab draft put netem and tbf on the sender's own veth egress, inside the netns holding the TCP or QUIC socket. In that position Linux TCP gets local signals that UDP never sees: TSQ backpressure, and qdisc drop return codes treated as local congestion. Upload shaping would then have been lossless backpressure for TCP but silent drops for QUIC.
+- **Fix.** Each node now has a socket-free access netns `p2ps-m<i>` (an L2 bridge), which holds all qdiscs. *Alternative:* ifb redirect. Rejected: the ifb module isn't loaded either, and the result is harder to reason about.
+- No data had been collected with the old layout.

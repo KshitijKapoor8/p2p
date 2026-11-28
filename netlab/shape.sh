@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Apply link conditions (DESIGN §9) to every access link.
 # Usage: shape.sh <rtt_ms> <loss_pct> <random|ge> <up_mbps> <down_mbps> <src_up_mbps>
-# A node-to-node packet crosses 2 netem qdiscs (sender v<i> egress = upload, receiver r<j> egress =
-# download), so each qdisc gets one-way delay rtt/4 and loss p_link = 1 - sqrt(1 - p).
+# Qdiscs live only in the socket-free access netns p2ps-m<i>: b<i> egress = upload, a<i> egress =
+# download. A node-to-node packet crosses 2 netem qdiscs (sender upload, receiver download), so each qdisc gets one-way delay rtt/4 and loss p_link = 1 - sqrt(1 - p).
 # GE: simple Gilbert model, loss 100% in Bad, mean burst 4 packets (r = 25%), p = L*r/(1-L).
 set -euo pipefail
 rtt=$1 loss=$2 burst=$3 up=$4 down=$5 srcup=$6
@@ -25,7 +25,7 @@ apply() { # ns dev rate_mbps
 }
 for ns in $(ip netns list | awk '{print $1}' | grep '^p2ps-n'); do
   i=${ns#p2ps-n}
-  if [[ $i == 0 ]]; then apply "$ns" "v$i" "$srcup"; else apply "$ns" "v$i" "$up"; fi
-  apply p2ps-rt "r$i" "$down"
+  if [[ $i == 0 ]]; then apply "p2ps-m$i" "b$i" "$srcup"; else apply "p2ps-m$i" "b$i" "$up"; fi
+  apply "p2ps-m$i" "a$i" "$down"
 done
 echo "shaped: rtt=${rtt}ms loss=${loss}% ($burst) per-qdisc delay=${d}ms loss=${pl}%"
