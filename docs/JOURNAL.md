@@ -259,3 +259,21 @@
 - **The mini-sweep keeps running unattended** after this session stops. Pre-sweep `verify.sh` was ALL PASS (0 / 1.86 / 4.76% measured for 0 / 2 / 5%; one-way delay 40.02 ms).
 - `netlab/punch-matrix.sh` is committed **untested**. Its release build was interrupted, and it must use a separate `CARGO_TARGET_DIR` so the sweep's binary is not replaced mid-run.
 - No results from the mini-sweep have been analysed yet.
+
+## 2026-11-27 (resumed): H4 UDP punch matrix (QUIC)
+- **Setup.** `results/h4-punch`, binary from `target-punch` (HEAD 18b7a11). NATs `1:eim 2:eim 3:edm 4:edm 5:eim-eif 6:eim-adf`. Rendezvous on public node 0. 80 ms RTT, 0% loss. 20 attempts per pair, each from a fresh port (fresh mapping). Initiator view. Analysis: `analysis/punch.py`.
+
+  | initiator / target | ok / n | success [Wilson 95%] | median time to connection |
+  |---|---|---|---|
+  | eim / eim | 20/20 | 1.00 [0.84, 1.00] | 81.5 ms |
+  | eim / eim-adf | 20/20 | 1.00 [0.84, 1.00] | 81.5 ms |
+  | eim / eim-eif | 20/20 | 1.00 [0.84, 1.00] | 81.6 ms |
+  | eim-adf / edm | 20/20 | 1.00 [0.84, 1.00] | 121.7 ms |
+  | eim-eif / edm | 20/20 | 1.00 [0.84, 1.00] | 121.6 ms |
+  | eim / edm | 0/20 | 0.00 [0.00, 0.16] | – (5 s timeout → relay-needed) |
+  | edm / edm | 0/20 | 0.00 [0.00, 0.16] | – |
+
+- **Reading.** Outcomes are deterministic per NAT class and match RFC 4787 theory and the manual probe matrix. The symmetric↔symmetric part of H4 holds for UDP.
+  - Pairs involving EDM succeed only when the other side filters by address or not at all (ADF/EIF). That costs about 0.5 RTT extra, because the first Initial toward the EDM side's predicted port is lost and the retransmission or reverse path completes.
+  - An EIM-APDF target behind an EDM peer fails: the EDM side's new external port never matches what the APDF filter allows.
+- **Limits.** 0% loss only, and a single host. Mapping lifetimes are not exercised. The TCP half of H4 (simultaneous open) is in progress.
