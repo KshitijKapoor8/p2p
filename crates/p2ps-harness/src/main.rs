@@ -5,6 +5,7 @@
 mod bulk;
 mod config;
 mod manifest;
+mod punch;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -64,6 +65,49 @@ enum Cmd {
         secs: u64,
         #[arg(long, default_value = "cubic")]
         cc: String,
+    },
+    /// Standalone hole-punch experiment (M10): `--role rendezvous|peer|gen-tls`.
+    Punch {
+        #[arg(long)]
+        role: String,
+        #[arg(long, default_value = "quic-multi")]
+        transport: String,
+        #[arg(long)]
+        tls_dir: PathBuf,
+        /// Rendezvous signalling (JSON-lines TCP) address: listen (rendezvous) or dial (peer).
+        #[arg(long)]
+        json: Option<std::net::SocketAddr>,
+        /// Rendezvous data-transport address: listen (rendezvous) or dial (peer).
+        #[arg(long)]
+        data: Option<std::net::SocketAddr>,
+        #[arg(long, default_value = "cubic")]
+        cc: String,
+        /// rendezvous: punch give-up time handed to peers.
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+        /// rendezvous: exit after this many seconds (default: run until Ctrl-C).
+        #[arg(long)]
+        secs: Option<u64>,
+        /// peer: own peer id.
+        #[arg(long)]
+        id: Option<u32>,
+        /// peer: id to request a punch to (omit on the passive side).
+        #[arg(long)]
+        target: Option<u32>,
+        /// peer: local IP to bind (a fresh port is used per attempt).
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: std::net::IpAddr,
+        #[arg(long, default_value_t = 1)]
+        attempts: u32,
+        /// peer: NAT-pair label copied into the punch event (e.g. "eim-apdf/eim-apdf").
+        #[arg(long, default_value = "none")]
+        nat_pair: String,
+        /// peer: max wait for each rendezvous step (registration, PunchAt), seconds.
+        #[arg(long, default_value_t = 30)]
+        wait_s: u64,
+        /// peer: JSONL event log path.
+        #[arg(long)]
+        log: Option<PathBuf>,
     },
 }
 
@@ -127,6 +171,68 @@ fn main() -> Result<()> {
                         }
                     }
                     _ => bail!("role must be server|client|gen-tls"),
+                }
+            })
+        }
+        Cmd::Punch {
+            role,
+            transport,
+            tls_dir,
+            json,
+            data,
+            cc,
+            timeout_ms,
+            secs,
+            id,
+            target,
+            bind,
+            attempts,
+            nat_pair,
+            wait_s,
+            log,
+        } => {
+            if role == "gen-tls" {
+                std::fs::create_dir_all(&tls_dir)?;
+                return Ok(TlsMaterial::generate()?.save(&tls_dir)?);
+            }
+            let cfg = p2ps_transport::TransportConfig {
+                kind: TransportKind::parse(&transport).context("transport")?,
+                cc: config::parse_cc(&cc)?,
+                ..Default::default()
+            };
+            if cfg.kind == TransportKind::Tcp {
+                bail!("TCP simultaneous open is M100; punch mode supports the QUIC arms only");
+            }
+            let (json, data) = (json.context("--json")?, data.context("--data")?);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                match role.as_str() {
+                    "rendezvous" => {
+                        let rc = p2ps_rendezvous::server::RdvConfig {
+                            punch_timeout_ms: timeout_ms,
+                            ..Default::default()
+                        };
+                        punch::rendezvous::<QuicTransport>(json, data, cfg, &tls_dir, rc, secs)
+                            .await
+                    }
+                    "peer" => {
+                        let a = punch::PeerArgs {
+                            id: id.context("--id")?,
+                            target,
+                            bind,
+                            json,
+                            data,
+                            attempts,
+                            nat_pair,
+                            wait: std::time::Duration::from_secs(wait_s),
+                            log: log.as_deref(),
+                        };
+                        punch::peer::<QuicTransport>(a, cfg, &tls_dir).await
+                    }
+                    _ => bail!("role must be rendezvous|peer|gen-tls"),
                 }
             })
         }
