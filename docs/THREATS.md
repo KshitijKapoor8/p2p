@@ -39,3 +39,7 @@ Each threat below gives its mitigation and the residual risk that remains after 
 20. **Run-length granularity** (review B3). Each run contributes about 106 counted chunks per peer at 120 s. Per-peer on-time resolution is therefore about 1 pp, and the run mean (over 10 peers) is the unit of analysis.
 21. **Arm order** (review N7). Within a seed, arms run back-to-back in an order that rotates per seed, so slow drift (thermal, background load) does not systematically favour one arm.
 22. **NAT reaction to unsolicited packets.** Emulated NATs silently drop unsolicited inbound packets. Real NATs that answer an early SYN with RST or ICMP can break TCP simultaneous open while leaving UDP punching intact. H4's TCP-vs-UDP comparison holds only for silent-drop NATs.
+23. **Split-TCP relay (NAT streaming runs).** The TCP relay splices two TCP connections, so loss recovery on each leg runs over about half the RTT. The QUIC UDP relay stays end-to-end. This favours TCP on relayed links, which is conservative for H1. Results are reported split by link method.
+24. **UDP relay drops.** The QUIC arm's relay can drop datagrams under bursts that the qdisc loss check does not see. Any drop after pairing makes the run INVALID.
+25. **Endpoint-per-link in NAT runs** versus endpoint-per-node in flat runs: socket buffers differ in how they are shared. NAT and flat cells are never pooled.
+26. **Shared test PKI.** Every node, the rendezvous included, has the same cert and key, so a malicious rendezvous could MITM. This does not affect the measurements.

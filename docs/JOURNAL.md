@@ -412,3 +412,24 @@
   - The relay-fallback part is supported: symmetric↔symmetric and cone↔symmetric (eim/edm) need the relay, and the relay always works.
   - The TCP-less-often part is not supported.
 - **Open:** the relay is not yet in the streaming `run` path, so M10 "relayed bytes / total" exists only for punch sessions. That needs the harness NAT integration (architect).
+
+## 2026-11-27 (resumed): Architect decision on NAT-enabled streaming runs (approved with changes)
+- **Decision.** Every overlay edge in a NAT run goes through rendezvous, then a coordinated punch, then relay fallback. This happens in a fixed setup phase `[setup_start, t0)` with `setup_ms = 20 s`, the same for every arm and seed. Joins and the stream start after t0, so connection setup never overlaps steady state.
+  - `client::establish_edges<T: PunchTransport>` sets up each edge with its own endpoint and signalling connection, using attempt id `(lo<<16)|hi`.
+  - `p2ps-peer` gains `run_established<C: Conn>(cfg, Vec<Link{peer, conn, relayed}>, log)`. The existing `run<T>` is unchanged, so mini-sweep code paths are not affected.
+  - The public entry points of `p2ps-peer` are now architect-gated.
+- **The relay moves off node 0.** The rendezvous and relay for streaming runs go on a dedicated unshaped core node, `p2ps-relay` (10.0.2.250), enabled with `P2PS_RELAY=1`. A relayed path then crosses the same two shaped stages as a direct path, and relay traffic never shares the source's uplink. If it stayed on node 0, M6 and M1 would be confounded by relayed bytes, and those bytes could differ per arm.
+- **M10, primary measure:** app-level receiver-side relayed bytes / total bytes over the steady-state window. **Secondary:** wire-level relay-session bytes, which differ per arm by construction (QUIC duplicate handshakes).
+- **New INVALID reasons:** `edge_not_established`, `edge_up_after_t0`, `relay_drops_after_pair`, `rendezvous_crashed`, `rdv_log_missing`.
+- **Known asymmetries:**
+  - R2: the TCP relay is a split-TCP proxy, which favours TCP on relayed links (conservative for H1).
+  - R3: the UDP relay can drop datagrams (caught by INVALID).
+  - R5: NAT runs use one endpoint per link, flat runs one endpoint per node. Do not pool NAT and flat cells.
+  - R7: a shared test PKI.
+- **Rejected alternatives:**
+  - one shared endpoint with demultiplexing (concurrent punches would close each other's connections);
+  - an adaptive "start when all links are up" barrier (t0 would differ per arm);
+  - a longer warm-up;
+  - the relay on node 0;
+  - a peer-shaped relay link (future work);
+  - a kernel L4 relay (future work).
