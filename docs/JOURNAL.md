@@ -152,3 +152,27 @@
 - **verify.sh rewritten** (review B4 (d)). It runs the one-way probe for random 0/2/5% at 80 ms, 5000 pkts each, prints a PASS/FAIL table, and writes per-cell JSON to `results/netlab-verify/`. PASS criteria: loss within ±30% relative (< 0.1% when p = 0), p50 OWD within ±10% of RTT/2, receiver RcvbufErrors = 0. The exit status is non-zero on any FAIL.
   - First run: 0.000% / 1.860% / 4.780% measured, OWD p50 40.022–40.023 ms, ALL PASS.
   - Not done: harness manifests do not yet embed the verify JSON. That needs a harness change outside the LossCheck scope.
+
+## 2026-11-27 (post-reboot): Netlab smoke rerun; the operating point sits on a throughput cliff
+- **Rerun** `results/rerun1/smoke-netlab-arms` (binary ec452da, after the UDP-GSO fix). All 2% cells measure 2.05–2.10% path loss with the corrected LossCheck formula. Node CPU is about 0.1 s per node per run.
+- **2% / 80 ms, one seed (n=1, exploratory only):**
+
+  | arm | on-time | e2e p50 / p99 | stall ratio | control p95 |
+  |---|---|---|---|---|
+  | QUIC-multi | 97.8% | 3.9 / 8.0 s | 3.7% | 103 ms |
+  | QUIC-single | 100% | 3.6 / 5.5 s | 2.3% | 898 ms |
+  | QUIC-multi-RR | 42.4% | 6.9 / 14.3 s | 29.4% | 184 ms |
+  | TCP | 49.3% | 5.5 / 11.7 s | 22.1% | 2129 ms |
+
+  - TCP had 61 request timeouts and 44 duplicate chunks, against 2 and 2 for QUIC-single. Even at hop 0 (direct from the source), TCP's p50 arrival latency was 2.9 s against 1.75 s.
+  - At 0% loss every arm was at 100% on-time. Control-path p95 was still about 2× higher on single-bytestream arms (≈ 270 ms against ≈ 145 ms), because control messages wait behind chunk writes (THREATS #19).
+- **Stack calibration** (`netlab/bulk.sh`, a new `p2ps-harness bulk` mode): single-connection bulk goodput n1 → n2, 80 ms, no rate cap.
+  - At 0% loss: TCP 93.6 vs QUIC-single 92.7 Mbps.
+  - At 2% loss over 5 paired seeds: **TCP 1.16 / 1.16 / 1.06 / 1.32 / 1.28 Mbps (mean 1.20)** against **QUIC 1.36 / 1.28 / 1.20 / 1.44 / 1.36 (mean 1.33)**. QUIC is ahead in 5 of 5 seeds, by about +11%.
+  - The Mathis estimate is about 1.25 Mbps. In one TCP run the receiver saw a > 2 s silence and stopped at 23.7 s, which looks like RTO backoff.
+- **Interpretation (hypothesis, not yet a result).** The stream bitrate (1.2 Mbps) sits between the two stacks' loss-limited per-connection throughput. A source→peer connection must carry close to the full bitrate, so at 2% / 80 ms TCP crosses a throughput cliff (timeouts, then re-requests, then more load) and quinn just clears it.
+  - The large TCP vs QUIC-single gap is therefore most likely a **congestion-control implementation and capacity effect, not HoL**. This is exactly the Kakhki et al. pitfall.
+  - The within-stack contrast (QUIC-multi vs QUIC-single) is unaffected and remains the clean HoL test. Here it is −2 pp, not positive.
+  - The RR result (42%) shows that equal-priority stream interleaving is harmful: every in-flight chunk is late.
+- **Also changed:** tbf now uses an explicit byte limit of 100 ms at line rate. Previously `latency 100ms` allowed up to about 165 ms, as the calibration found.
+- **Decision needed from the PI** before the mini-sweep: how to handle the throughput regime (normalised load ρ = bitrate / per-connection capacity).

@@ -2,6 +2,7 @@
 //!
 //! The only place outside p2ps-transport allowed to look at the transport kind (dispatch).
 
+mod bulk;
 mod config;
 mod manifest;
 
@@ -45,6 +46,25 @@ enum Cmd {
     },
     /// Internal: run a single node from its JSON spec.
     Node { spec: PathBuf },
+    /// Stack calibration: single-connection bulk goodput (run server and client in two netns).
+    Bulk {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        transport: String,
+        /// server: listen addr; client: local bind addr
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// client only: server addr
+        #[arg(long)]
+        remote: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        secs: u64,
+        #[arg(long, default_value = "cubic")]
+        cc: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -70,6 +90,46 @@ fn main() -> Result<()> {
             config::sweep(&config, &out, |rc, src, out| run(rc, src, out).map(|_| ()))
         }
         Cmd::Node { spec } => node_main(&spec),
+        Cmd::Bulk {
+            role,
+            transport,
+            addr,
+            remote,
+            tls_dir,
+            secs,
+            cc,
+        } => {
+            if role == "gen-tls" {
+                std::fs::create_dir_all(&tls_dir)?;
+                return Ok(TlsMaterial::generate()?.save(&tls_dir)?);
+            }
+            let cfg = p2ps_transport::TransportConfig {
+                kind: TransportKind::parse(&transport).context("transport")?,
+                cc: config::parse_cc(&cc)?,
+                ..Default::default()
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                match (role.as_str(), cfg.kind) {
+                    ("server", TransportKind::Tcp) => {
+                        bulk::server::<TcpTransport>(addr, cfg, &tls_dir, secs).await
+                    }
+                    ("server", _) => bulk::server::<QuicTransport>(addr, cfg, &tls_dir, secs).await,
+                    ("client", k) => {
+                        let r = remote.context("--remote")?;
+                        if k == TransportKind::Tcp {
+                            bulk::client::<TcpTransport>(addr, r, cfg, &tls_dir, secs).await
+                        } else {
+                            bulk::client::<QuicTransport>(addr, r, cfg, &tls_dir, secs).await
+                        }
+                    }
+                    _ => bail!("role must be server|client|gen-tls"),
+                }
+            })
+        }
     }
 }
 

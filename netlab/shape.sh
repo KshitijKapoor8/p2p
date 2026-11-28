@@ -19,13 +19,15 @@ lossarg=()
 if [[ $(python3 -c "print(1 if $loss>0 else 0)") == 1 ]]; then
   if [[ $burst == ge ]]; then lossarg=(loss gemodel "${gp}%" "${gr}%" 100% 0%); else lossarg=(loss random "${pl}%"); fi
 fi
+# tbf queue: explicit byte limit = 100 ms at line rate (not latency=, which iproute2 sizes as
+# rate*latency + burst, i.e. up to ~165 ms at 4 Mbps; calibration 2026-11-27).
 apply() { # ns dev rate_mbps qdisc_index
   local ns=$1 dev=$2 rate=$3 qi=$4
   local seedarg=()
   [[ -n $seed ]] && seedarg=(seed $((seed * 1000 + qi)))
   ip netns exec "$ns" tc qdisc del dev "$dev" root 2>/dev/null || true
   ip netns exec "$ns" tc qdisc add dev "$dev" root handle 1: netem delay "${d}ms" "${lossarg[@]}" "${seedarg[@]}" limit 100000
-  ip netns exec "$ns" tc qdisc add dev "$dev" parent 1: handle 10: tbf rate "${rate}mbit" burst 32kb latency 100ms
+  ip netns exec "$ns" tc qdisc add dev "$dev" parent 1: handle 10: tbf rate "${rate}mbit" burst 32kb limit "$(awk -v r="$rate" 'BEGIN{l=int(r*1e6/8*0.1); if (l<33000) l=33000; print l}')"
 }
 for ns in $(ip netns list | awk '{print $1}' | grep '^p2ps-n'); do
   i=${ns#p2ps-n}

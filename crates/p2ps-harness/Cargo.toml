@@ -13,6 +13,7 @@ p2ps-peer.workspace = true
 p2ps-sched.workspace = true
 p2ps-metrics.workspace = true
 tokio.workspace = true
+bytes.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
