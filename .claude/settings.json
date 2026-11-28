@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=$(jq -r '.tool_input.file_path // empty'); case \"$f\" in *.rs) cd \"$CLAUDE_PROJECT_DIR\" && [ -f Cargo.toml ] && cargo fmt --all >/dev/null 2>&1 || true ;; esac; exit 0"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd=$(jq -r '.tool_input.command // empty'); case \"$cmd\" in *'git commit'*) cd \"$CLAUDE_PROJECT_DIR\" || exit 0; [ -f Cargo.toml ] || exit 0; out=$(cargo clippy --workspace --all-targets -- -D warnings 2>&1) || { echo \"cargo clippy failed; fix warnings before committing:\" >&2; echo \"$out\" | command tail -n 40 >&2; exit 2; } ;; esac; exit 0"
+          }
+        ]
+      }
+    ]
+  }
+}
