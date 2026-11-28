@@ -33,6 +33,7 @@ Related work shows the gap is narrow (RELATED_WORK §7). The contribution is the
 - The source publishes chunk `s` at wall-clock time `pub(s) = t0 + (s+1)·D`. A chunk is complete when its interval ends. D is the chunk duration (1 s by default).
 - The source is a node in the overlay with degree `k_src`. It is pull-only: it serves requests and never requests anything.
 - Peers pull missing chunks inside a sliding window, re-serve what they hold, and run a playout simulation. Nothing is decoded.
+- In NAT streaming runs the rendezvous and its relay run on the dedicated unshaped core node `p2ps-relay` (§9), never on the source node, so relayed bytes never share the source's uplink.
 
 ## 3. Crate layout (Cargo workspace `crates/`)
 
@@ -43,8 +44,8 @@ Related work shows the gap is narrow (RELATED_WORK §7). The contribution is the
 | `p2ps-transport` | `Transport` / `Conn` traits; `quic_multi`, `quic_single`, `quic_single_data` (secondary ablation), `tcp`, `tcp_n` (secondary); shared TLS config | proto, metrics |
 | `p2ps-sched` | `Scheduler` trait: random, rarest-first, EDF, hybrid | proto |
 | `p2ps-source` | Synthetic chunk trace (seeded), or an ffmpeg-segmented file; wall-clock publisher | proto |
-| `p2ps-peer` | Neighbor management, buffer maps, pull loop, re-serve, playout simulation. **Generic over `T: Transport`.** | proto, transport (trait only), sched, metrics |
-| `p2ps-rendezvous` | Registration, neighbor assignment, address reflection (UDP and TCP), punch coordination, relay fallback with byte accounting (inside the rendezvous process, one session per pair and attempt on its own port: a UDP datagram relay for the QUIC arms, a token-paired TCP splice for TCP; it never terminates QUIC/TLS, which stays end-to-end; one `relayed` JSON line per session) | proto, metrics, transport (traits + `PunchTransport` impls for QuicTransport/TcpTransport, whose `RELAY` const picks the relay type; no kind dispatch), tokio, serde_json, socket2; JSON-lines signalling over TCP (out-of-band, identical for all arms); reflexive address observed via the data transport itself |
+| `p2ps-peer` | Neighbor management, buffer maps, pull loop, re-serve, playout simulation. **Generic over `T: Transport`.** Two entry points share one event loop: `run<T>` (flat runs: accept loop + dials) and `run_established<C: Conn>(cfg, Vec<Link{peer, conn, relayed}>, log)` (NAT runs: links set up before t0; no accept loop, no dials, no `conn_up`; `bytes.relayed` = all four counters on relayed links). The public entry points are architect-gated. | proto, transport (trait only), sched, metrics |
+| `p2ps-rendezvous` | Registration, neighbor assignment, address reflection (UDP and TCP), punch coordination, relay fallback with byte accounting (inside the rendezvous process, one session per pair and attempt on its own port: a UDP datagram relay for the QUIC arms, a token-paired TCP splice for TCP; it never terminates QUIC/TLS, which stays end-to-end; one `relayed` JSON line per session). `client::establish_edges<T>` sets up all of a node's overlay edges concurrently for NAT streaming runs: one signalling connection and one endpoint on `(bind_ip, 0)` per edge, attempt id `(lo<<16)\|hi`, the later joiner initiates, punch then relay. In streaming runs the rendezvous process runs in `p2ps-relay` (netlab) or on 127.0.0.1 (loopback) | proto, metrics, transport (traits + `PunchTransport` impls for QuicTransport/TcpTransport, whose `RELAY` const picks the relay type; no kind dispatch), tokio, serde_json, socket2; JSON-lines signalling over TCP (out-of-band, identical for all arms); reflexive address observed via the data transport itself |
 | `p2ps-harness` | Binary: `run` / `sweep` / `node` subcommands, TOML config, netns exec, manifest | all |
 
 **One binary:** `p2ps-harness node --role {source,peer,rendezvous} ...` runs inside a netns. `run` spawns these processes via `ip netns exec`. Using one binary means one build and one git SHA in every manifest.
@@ -133,7 +134,8 @@ The same framing is used on every channel. A QUIC-multi uni stream carries exact
 
 Parameters, identical across arms, live in the `[peer]` TOML section. Defaults are shown.
 
-- `k=4` neighbors. Neighbor assignment is computed **offline by the harness** with `p2ps_rendezvous::build_graph(n, k, k_src, seed)` and handed to each node. This guarantees identical graphs across arms. For each edge, the endpoint that joins later dials. (The online rendezvous is only needed for NAT/punching experiments.) The graph is a seeded greedy-fill random graph: nodes are visited in random order and each takes random eligible partners until it reaches degree k. The source is capped at `k_src=4`, links are bidirectional, and the graph is retried with seed+i until it is connected. The same seed gives the same graph in every arm.
+- `k=4` neighbors. Neighbor assignment is computed **offline by the harness** with `p2ps_rendezvous::build_graph(n, k, k_src, seed)` and handed to each node. This guarantees identical graphs across arms. For each edge, the endpoint that joins later dials. (The online rendezvous is only needed for NAT/punching experiments.)
+  - **NAT streaming runs** (`[nat]` in the run config): no dials at join. Every edge is set up in a fixed **setup phase** `[setup_start, t0)` with `setup_ms` = 20 s, identical for every arm and seed: rendezvous registration, a coordinated punch (5 s timeout), then relay fallback (5 s), with the later joiner as initiator. Joins and the stream start after t0 (joins at t0 + 1 s + stagger, as in flat runs), so connection setup never overlaps steady state. Each node writes one attempt report per edge to `<node>.punch.jsonl`; a failed edge is logged as `conn_down{reason: "setup failed"}` and the run is INVALID. NAT and flat cells are never pooled (one endpoint per link vs one per node). The graph is a seeded greedy-fill random graph: nodes are visited in random order and each takes random eligible partners until it reaches degree k. The source is capped at `k_src=4`, links are bidirectional, and the graph is retried with seed+i until it is connected. The same seed gives the same graph in every arm.
 - **Buffer map:** sent every `bm_interval=250 ms`, plus a HAVE on each new chunk. It advertises the `2W` seqs ending at the newest held seq.
 - **Request window:** `[lo, min(newest_seen, lo+W−1)]` with `W=10`, where `lo = play_seq+1` after startup and `s0` before (review N4).
 - **Pull loop** (tick 50 ms): candidates are the missing seqs in `[play_pos, newest_seen]` held by ≥1 neighbor.
@@ -166,8 +168,8 @@ Notation: `pub(s)` = the source publish time (event `publish`); `rx_p(s)` = the 
 | M6 | Source upload bytes (**not yet implemented**; M100) | Payload and control bytes sent by the source, against N. P2P vs the client–server baseline (every peer's only neighbor is the source; same transport). |
 | M7 | Control-path latency | `recv_ns − sent_ns` for BUFFERMAP and REQUEST. Isolates control-path HoL. |
 | M8 | Overhead | (control bytes received + duplicate chunk payload bytes) / unique payload bytes delivered, summed over peers. As implemented, chunk framing (6 B header + 25 B chunk header per chunk, < 0.03%) is omitted. Measured at the application layer; transport header overhead (QUIC and TLS records) is reported separately from interface counters (`ip -s link`). |
-| M9 | Connection setup | `handshake_ns` per connection (TCP: SYN to TLS finished; QUIC: Initial to handshake confirmed), also expressed in RTTs. Reported separately and never mixed into M1–M5. |
-| M10 | Hole-punch success | Per (NAT-pair class, transport): success = a direct connection established within 5 s of the punch instant. Otherwise relay. Report success / attempts, Wilson 95% CI, and relayed bytes / total bytes. |
+| M9 | Connection setup | `handshake_ns` per connection (TCP: SYN to TLS finished; QUIC: Initial to handshake confirmed), also expressed in RTTs. Reported separately and never mixed into M1–M5. In NAT runs the `conn_up` events come from the setup phase (method punched\|relayed) and the per-edge punch/relay times from the manifest's `edges[]`; both lie before t0. |
+| M10 | Hole-punch success | Per (NAT-pair class, transport): success = a direct connection established within 5 s of the punch instant. Otherwise relay. Report success / attempts, Wilson 95% CI, and relayed bytes / total bytes. In NAT streaming runs, **primary:** app-level, receiver-side relayed bytes / total bytes over the steady-state window (from `bytes` events: `ctrl_rx + data_rx` on relayed links / on all links). **Secondary:** wire-level relay-session bytes (rendezvous `relayed` lines), which differ per arm by construction (QUIC duplicate handshakes, TLS vs QUIC framing). |
 
 **Unit of analysis:** one run (peers within a run are correlated). The statistic is the mean of paired differences across seeds, with a 95% bootstrap CI (10,000 resamples, percentile method) and Wilcoxon signed-rank as a secondary test. A run is **INVALID** (kept and reported, but excluded) if any of these holds:
 
@@ -175,6 +177,16 @@ Notation: `pub(s)` = the source publish time (event `publish`); `rx_p(s)` = the 
 - measured loss outside ±30% (relative) of the configured value,
 - any process crashed,
 - any peer log is missing.
+
+NAT streaming runs are also INVALID on:
+
+- `edge_not_established`: an overlay edge has no usable connection on both sides after setup;
+- `edge_up_after_t0`: an edge became usable after t0 (setup overlapped the stream);
+- `relay_drops_after_pair`: the UDP relay dropped a datagram after both sides were pinned (`dropped_after_pair` > 0);
+- `rendezvous_crashed`: the rendezvous exited before the harness stopped it;
+- `rdv_log_missing`: `rdv.jsonl` is missing or empty.
+
+A gateway label that does not match `nat.types`, or a missing `p2ps-relay`, aborts the run before anything is written.
 
 ### JSONL schema (`p2ps-metrics`, one file per node: `results/<run>/<node>.jsonl`)
 
@@ -231,6 +243,7 @@ Each line looks like `{"t": <ns CLOCK_MONOTONIC>, "node": "p3", "ev": "<type>", 
     - Mapping timeouts other than the kernel and set defaults.
     - ADM ("address-dependent mapping"), which is rare.
     - TCP filtering classes beyond the set rules (not probed).
+- **Relay node (NAT streaming runs):** opt-in with `P2PS_RELAY=1`. Netns `p2ps-relay` at 10.0.2.250/16 is attached directly to `br0` (veth `vr`–`cr`) with no access netns and no qdisc. It runs the rendezvous and relay (signalling 10.0.2.250:3480, data 10.0.2.250:4433). A relayed path therefore crosses the same two shaped access links as a direct path. It has the endpoint sysctls (cubic, slow-start-after-idle 0, ECN 0, rmem/wmem_max ≥ 4 MiB, read back into the manifest) and offloads off with the same check. The relay is not rate-limited; a peer-shaped relay link is future work.
 - **Link conditions:** applied in a per-node, socket-free access netns `p2ps-m<i>` (an L2 bridge between the node's veth and the core's veth), on both of its egress ports. No qdisc ever sits in a namespace with endpoint sockets (THREATS #4).
   - The egress toward the core is upload and the egress toward the node is download. A peer-to-peer packet therefore crosses 2 netem qdiscs.
   - For a configured path RTT R and path loss p: each qdisc gets one-way delay R/4, and loss `p_link = 1 − sqrt(1 − p)`, so the end-to-end per-direction loss is p.
@@ -251,7 +264,8 @@ The manifest records:
 - the TLS suite, socket buffer sizes and quinn windows;
 - the netem and tbf command lines plus measured RTT and loss;
 - per-run CPU (peak and mean from `/proc/stat`), process exit codes and the INVALID reasons;
-- the timestamps for start and end.
+- the timestamps for start and end;
+- NAT runs (`nat`): `types` plus each gateway's label and `nft -s -t list ruleset` SHA-256; the rendezvous config (netns, addresses, timeouts, lead, relay idle and buffers) and its exit; the `p2ps-relay` sysctls; `setup_start_ns`, `t0_ns`, `setup_ms`; `edges[]` (a, b, attempt, nat_pair, method, punch elapsed, relay elapsed, up_ns); the sorted `relayed_edges`; the `relay_sessions` lines and their totals.
 
 ## 11. Threats to validity
 
