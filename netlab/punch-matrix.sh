@@ -4,7 +4,7 @@
 # Rendezvous on public node 0. Each NAT pair x transport: fresh rendezvous, passive target + initiator,
 # <attempts> attempts each from fresh ports (fresh NAT mappings). Path: 80 ms RTT, PUNCH_LOSS% loss (default 0).
 # NAT labels come from P2PS_NAT ("<node>:<type> ..."); the default is the map above. PAIRS overrides
-# the pair list. The manifest records the punch tie-break rule ("tiebreak": "v2", DESIGN §7).
+# the pair list. The manifest records the punch tie-break rule ("tiebreak": os.environ.get("TIEBREAK", "v2"), DESIGN §7).
 # RELAY=1: peers fall back to the rendezvous's relay after a failed punch (--relay); the rendezvous
 # prints one "relayed" JSON line per relay session (byte accounting) when it ends or on SIGTERM.
 set -euo pipefail
@@ -15,7 +15,7 @@ python3 - "$out/manifest.json" "$bin" "$n" "$*" <<'PY'
 import hashlib, json, os, subprocess, sys, time
 out, b, n, ts = sys.argv[1:]
 g = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout.strip()
-json.dump({"kind": "punch-matrix", "tiebreak": "v2", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+json.dump({"kind": "punch-matrix", "tiebreak": os.environ.get("TIEBREAK", "v2"), "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "git_sha": g("git", "rev-parse", "HEAD"), "git_dirty": bool(g("git", "status", "--porcelain", "--", "crates", "netlab")),
            "bin": b, "bin_sha256": hashlib.sha256(open(b, "rb").read()).hexdigest(),
            "attempts": int(n), "transports": ts.split(), "nat": os.environ.get("P2PS_NAT", ""),

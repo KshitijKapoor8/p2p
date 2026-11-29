@@ -1,0 +1,12 @@
+# Quick core sweep for the Tuesday presentation (JOURNAL 2026-11-28 "quick core"). Replaces the
+# 900-run full core sweep, which does not fit the time left. Adds the RTT axis the mini-sweep lacks.
+# 3 arms (quic-multi, quic-single = H3 ablation, tcp) x 600 kbps x loss {0,2,3.5,5}% x RTT {20,80,160} ms
+# x random x seeds 1-5 = 180 runs of 120 s streams, ~6.6 h at the mini-sweep's ~131 s/run.
+base = "configs/base-netlab.toml"
+name = "quick-core"
+transports = ["quic-multi", "quic-single", "tcp"]
+bitrate_bps = [600000]
+loss_pct = [0.0, 2.0, 3.5, 5.0]
+rtt_ms = [20, 80, 160]
+burst = ["random"]
+seeds = [1, 2, 3, 4, 5]
