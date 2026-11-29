@@ -774,4 +774,4 @@ The chain is `netlab/chains/h4-v4-20261128.sh`; status, natverify and logs are i
   | 160 ms | 3.19 | 3.03 | 5.90 |
 
   At 80 ms, where on-time is tied at 1.0, QUIC still delivers chunks ~35% sooner (p95: 1.31 s vs 2.18 s).
-- **Not done.** No mechanism analysis yet. The candidates are loss recovery (quinn vs Linux RACK/TLP), pacing (quinn paces, Linux Cubic without fq does not) and the uplink-drop asymmetry (THREATS #27). Bursty loss, BBR and larger N are also not run. n = 5 per cell.
+- **Not done.** No mechanism analysis yet. The candidates are loss recovery (quinn vs Linux RACK/TLP), pacing (quinn and Linux TCP pace differently; not yet measured) and the uplink-drop asymmetry (THREATS #27). Bursty loss, BBR and larger N are also not run. n = 5 per cell.
