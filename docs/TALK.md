@@ -1,0 +1,148 @@
+# Talk outline: 9 minutes, Tuesday
+
+Every number here comes from `results/` via `analysis/`. Tonight's quick-core sweep fills in the slots marked **[TONIGHT]**.
+
+| # | Slide | Time |
+|---|-------|------|
+| 1 | Title and question | 0:30 |
+| 2 | Why it might matter: head-of-line blocking | 1:00 |
+| 3 | Hypotheses | 0:40 |
+| 4 | What I built | 1:00 |
+| 5 | Making it fair | 0:50 |
+| 6 | Result 1: loss | 1:15 |
+| 7 | Result 2: the ablation surprise | 1:15 |
+| 8 | Result 3: RTT [TONIGHT] | 0:50 |
+| 9 | Result 4: NAT traversal | 0:50 |
+| 10 | Caveats and takeaways | 0:50 |
+
+---
+
+### 1. Title and question (0:30)
+**On slide:** "Does QUIC's stream multiplexing help P2P live streaming?" Below it, the research question in one line: how much does a QUIC stream per chunk improve on-time playback vs TCP in a mesh P2P overlay, and how do loss and RTT change that?
+
+**Say:** "Live-streaming swarms send video between viewers. Every peer is downloading and uploading at once, over lossy home links. QUIC was designed partly to fix one specific TCP problem. I wanted to measure whether that fix actually matters here."
+
+### 2. Why it might matter: head-of-line blocking (1:00)
+**On slide:** a diagram of the two designs.
+- **TCP:** chunks 5, 6, 7 travel in one ordered byte stream. One lost packet in chunk 5 holds back 6 and 7 until it is retransmitted.
+- **QUIC, stream per chunk:** each chunk has its own stream, so a loss in chunk 5 only delays chunk 5.
+
+**Say:** "That's head-of-line blocking. In live streaming each chunk has a deadline, so a chunk stuck behind someone else's lost packet can miss its deadline even though its own data arrived. The prediction is that QUIC should help more as loss and round-trip time go up."
+
+### 3. Hypotheses (0:40)
+**On slide:** the hypotheses, fixed before any data was collected.
+- **H1:** Under loss, QUIC with a stream per chunk beats TCP on on-time ratio, and the gap grows with loss and RTT.
+- **H2:** At 0% loss they are indistinguishable.
+- **H3:** The gain comes from removing head-of-line blocking, so QUIC over a *single* stream should look like TCP. This is the control.
+- **H4:** NAT hole-punching success depends on NAT type, and TCP punches less reliably than UDP.
+
+**Say:** "H3 is the important one. It separates 'QUIC helps' from 'multiplexing is why QUIC helps'."
+
+### 4. What I built (1:00)
+**On slide:** the system diagram (source, 10 peers, 4 neighbours each, rendezvous/relay) and the bullets:
+- A Rust mesh-pull overlay. 1-second chunks, a 6 s playout deadline, and a deadline-first scheduler that also favours rare chunks.
+- Four transport arms, all behind one interface:
+  - QUIC with a stream per chunk;
+  - QUIC stream per chunk with round-robin sending;
+  - QUIC with one stream;
+  - TCP + TLS 1.3.
+- NAT traversal: a rendezvous server, simultaneous-open hole punching for both transports, and a relay fallback.
+- The testbed is Linux network namespaces:
+  - netem adds delay and random loss;
+  - access links are capped at 4 Mbit/s up and 20 Mbit/s down;
+  - nftables emulates four NAT behaviours.
+
+**Say:** "Each run is a real 10-peer swarm on one machine, streaming for two minutes. Every run is logged, and invalid runs are flagged, not deleted."
+
+### 5. Making it fair (0:50)
+**On slide:**
+- Same congestion control on both (Cubic).
+- Same TLS 1.3 cipher suite, with no resumption or 0-RTT.
+- TCP_NODELAY on. Socket and flow-control buffers are equal (4 MB).
+- The peer and scheduler code is identical; only the transport changes.
+- Runs are paired: the same seed gives the same overlay graph, the same join times and the same loss pattern.
+- The first 5 s of warm-up is excluded. Connection setup is reported separately.
+
+**Say:** "Most QUIC-vs-TCP comparisons are really comparisons of two whole stacks. I held everything I could constant, and I'll come back to what I couldn't."
+
+### 6. Result 1: loss (1:15)
+**Figure:** `analysis/out/slides/4_ablation_by_bitrate.png`, left panel (600 kbps).
+
+**Numbers** (RTT 80 ms, 10 seeds, 95% CI):
+- 0% and 2% loss: every arm plays 100% of chunks on time. This supports H2: no gap without loss.
+- 5% loss:
+  - QUIC stream per chunk: 100%.
+  - QUIC one stream: 100%.
+  - TCP: 23% [15%, 32%].
+
+**Say:** "At 5% loss TCP collapses and QUIC doesn't. That's a 77-point gap. So far that matches H1. But look at the green line, QUIC with *one* stream: it's just as good."
+
+### 7. Result 2: the ablation surprise (1:15)
+**Figure:** the same figure, right panel (1200 kbps, closer to link capacity).
+
+**Numbers** at 2% loss:
+| Arm | On time |
+|-----|---------|
+| QUIC, one stream | 62% |
+| QUIC, stream per chunk | 27% |
+| TCP | 18% |
+| QUIC, per chunk, round-robin | 12% |
+
+At 5% loss every arm is near 0%: the link is simply overloaded.
+
+**Say:**
+- "This is the main finding, and it goes against H3."
+- "QUIC over a single ordered stream, which has exactly TCP's head-of-line blocking, beats TCP. Sometimes it also beats QUIC with a stream per chunk."
+- "So in this system QUIC's advantage does *not* come from removing head-of-line blocking. It comes from something else in the QUIC stack."
+- "Likely candidates are loss recovery and sending behaviour: quinn's QUIC and Linux TCP differ in how they detect losses and grow the congestion window."
+- "One clue: QUIC loses about 2.5% of packets at the upload bottleneck, against 1.4% for TCP. It is pushing harder."
+- "I haven't isolated the mechanism yet, and I'm not claiming one."
+
+### 8. Result 3: RTT [TONIGHT] (0:50)
+**Figures:** `1_ontime_vs_loss_by_rtt.png` (on-time vs loss in three panels: 20, 80 and 160 ms) and/or `2_gap_vs_tcp.png`.
+
+**Fill in:**
+- whether the QUIC − TCP gap grows with RTT (H1's second half);
+- whether QUIC-single still tracks QUIC-multi at every RTT (H3);
+- the loss level where TCP falls off, at each RTT.
+
+**Already known:** in the one pre-flight run at 160 ms and 5% loss, TCP played only 3% on time.
+
+**Say:** "Higher RTT means each retransmission costs more, so if head-of-line blocking mattered it should show most here."
+
+### 9. Result 4: NAT traversal (0:50)
+**Figures:** `5_nat_traversal.png` and `6_punch_time.png`.
+
+**Numbers:**
+- Cone NATs, and a symmetric NAT paired with a full-cone or address-filtering NAT: direct punching succeeds 20/20 per direction for **both** TCP and QUIC.
+- Symmetric paired with a port-restricted cone, and symmetric↔symmetric: 0/20 for both transports. The relay rescues every attempt at 0% loss.
+- H4's "TCP punches less often" is **not supported**: one-sided Fisher p = 1 in every NAT class.
+- Connection setup including TLS, at RTT 80 ms:
+  - QUIC: 82 ms (1.0 RTT) between cone NATs, 122 ms (1.5 RTT) with a symmetric NAT.
+  - TCP: 202 ms (2.5 RTT).
+- [If H4 v4 is in by then: the fairness fix to the tie-break rule, and that success no longer depends on peer id order.]
+
+**Say:** "NAT type decides success, not the transport. QUIC's real win here is setup time: about one and a half fewer round trips."
+
+### 10. Caveats and takeaways (0:50)
+**On slide, caveats:**
+- An emulated network with 10 peers and random loss only (no bursty loss yet).
+- One QUIC stack (quinn) vs one TCP stack (Linux). "QUIC" here means quinn.
+- HyStart: Linux TCP has it and quinn doesn't. It was disabled for tonight's run [confirm it was 0 in `results/quick-core-logs/provenance.txt`]. The trial runs had it on.
+- 5–10 seeds per cell.
+
+**On slide, takeaways:**
+1. Under loss QUIC massively outperforms TCP for P2P live streaming: 100% vs 23% on time at 5% loss.
+2. The gain is **not** from per-chunk streams. A single QUIC stream does as well or better, so head-of-line blocking isn't the bottleneck here.
+3. QUIC sets up connections through NATs about 1.5 RTT faster, and NAT traversal succeeds or fails the same way for both.
+
+**Future work:** isolate the mechanism (swap loss-recovery settings, use BBR on both), bursty loss, larger swarms.
+
+**Say:** "The headline isn't 'multiplexing fixes streaming'. It's 'QUIC helps a lot, for a different reason than the textbook one'. That's the next thing to pin down."
+
+---
+
+## Backup slides (only if asked)
+- Fairness details: buffers, cipher suite, `TCP_NODELAY`, paired seeds.
+- Bottleneck drops by direction: all drops happen on uplinks; downlinks show 0.00%.
+- The methodology review process: adversarial review before each milestone, and the corrections it forced.

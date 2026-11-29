@@ -702,3 +702,50 @@ The re-review (`docs/reviews/m75.md`, "Closure re-review") closed B4, B5 and B6 
   - **R-N1:** B4's natverify ran with map `1:eim 2:edm 3:eim-eif 4:eim 5:edm 6:eim-adf`, not the H4 v3 map. This is accepted because the gateways come from a per-type template indexed only by node. The v4 run did a same-map natverify (ALL PASS, `results/h4v4-logs/natverify.txt`).
   - **R-N2 correction:** the one-sided Fisher p for 95/100 vs 100/100 is **0.030**, not ≈0.06; that value belongs to 56/60 vs 60/60. The conclusion "consistent with, not demonstrated" stands, since the pre/post comparison was not a pre-registered test.
   - **R-N7:** the overnight chain's binary check no longer uses `grep -q` under pipefail.
+
+## 2026-11-29: H4 v4 results (pre-registered); the v2 tie-break fixes id order but loses QUIC punches at 5% loss
+
+The chain is `netlab/chains/h4-v4-20261128.sh`; status, natverify and logs are in `results/h4v4-logs/`.
+- natverify on the v4 map passed: `results/netlab-natverify/natverify-20261129T041427Z.json`.
+- Binaries: v4 is the 53a0bd9 build (tiebreak v2); the old-rule control is 6901387 (tiebreak v1).
+- Analysis: `analysis/punch.py`, which now has the pre-registered order test.
+
+**Pre-registered test 1 (v4 vs v1, by class and id order).**
+- The prediction is confirmed exactly at 0% loss. Under v1, edm/eif and edm/adf with the EDM node holding the *higher* id (node 7) fail 0/20 in both initiator directions, for both transports and at both loss levels (relay 20/20, except QUIC at 5% loss: 19, 18 and 19 of 20). Under v2 the same pairs reach 20/20 at 0%.
+- At 0%, every other cell is unchanged: EIM-family 20/20, eim↔edm and edm/edm 0/20 with relay 20/20, across all three transports.
+
+**Pre-registered test 2 (order independence under v2).** It passes: two-sided Fisher p = 1 in every (transport, class), at both loss levels.
+
+**Pre-registered test 3 (H4 proper, TCP < QUIC).**
+- p = 1 in every class at 0% and at 5%. TCP never punches less often than QUIC.
+- At 5% the difference runs the **other way** for QUIC on cone↔symmetric:
+  - edm/eim-eif: 69/80 vs TCP 80/80;
+  - edm/eim-adf: 77/80 vs 80/80.
+  The reverse direction was not pre-registered, so it is reported descriptively only.
+- Cone-family cells at 5% also drop: eim/eim 18/20 and eim/eim-eif 19/20. Under v1 (h4-v3-loss5) they were 20/20.
+
+**New failure mode (open bug, v2 under loss).**
+- In v4 at 5% loss, QUIC has 17 two-sided disagreements over 320 attempts. In h4-v3-loss5 under v1 it had 1 over 140.
+- In a disagreement, one side reports success and the other reports `connection lost` on a connection it had committed to: "dialed after HELLO: connection lost" 9 times, "dialed: connection lost" 6 times, against once under v1.
+- The failing side then falls back to the relay, but the other side never joins it, so the attempt ends with no connection at all (`relay-failed`).
+- Example: `quic-multi_eim-eif-edm_n5n3` attempt 2.
+  - H (node 5) keeps the accepted connection at 735 ms.
+  - L (node 3) loses its committed dial at 876 ms, then reports "relay dial still pending at deadline".
+- **Hypothesis, untested:** closing the loser (LOSER_GRACE) or a lost HELLO/close under loss tears down the connection the other side kept. Alternatively, the two sides commit to different connections when a HELLO is lost.
+- TCP is unaffected (80/80).
+- **Pre-registration consequence.** The plan called any EIM-family regression blocking for *adopting* v2. EIM-family is 57/60 under v4 vs 60/60 under v1 at 5% (two-sided Fisher p ≈ 0.24), so it is not significant. The mechanism, however, is a real protocol bug.
+- **Decision:**
+  - v2 stays merged; it fixes a deterministic 0/20 failure.
+  - The loss bug is an open issue for M100, to be fixed and re-run after the presentation.
+  - It does not touch the quick-core sweep, which runs with no NAT and no punching.
+  - H4 statements at 5% loss must carry this caveat.
+
+**Timing observations.**
+- TCP pairs where the EDM node has the higher id connect in 281.7 ms (3.5 RTT), against 201.7 ms (2.5 RTT) when the EDM node has the lower id. That is one extra RTT on the v2 adopt path.
+- QUIC takes 121.6 ms in both orders.
+
+**Contention check (review note).**
+- Commits cbabbba and 3686285, with their unpinned clippy hook, overlapped the first h4-v4-loss0 cells, which are TCP.
+- Those cells (n3n1, n1n3, n1n2) have the same success counts and time distributions as later TCP cells: p50 201.6–201.7 ms, p99 234–235 ms, the same as eim/eim-adf at the end of the TCP block. There is no sign of contention, so the cells are not marked.
+
+**M75 gate.** At 3686285 + docs (crates unchanged since 53a0bd9): `cargo test --workspace` gives 142 passed, 0 failed; clippy `-D warnings` exits 0; the analysis pytest gives 3 passed.

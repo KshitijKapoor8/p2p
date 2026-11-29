@@ -118,6 +118,26 @@ def main() -> None:
               f"{pcts(ms):<26} {rl:>3}/{n - k:<3}  {lab}")
     (OUT / f"punch_{root.name}.json").write_text(json.dumps(rows, indent=1))
 
+    # Order independence (H4 v4 pre-registration step 2): within a NAT-pair class with two different
+    # labels, compare cells where label X holds the lower node id against those where it holds the
+    # higher one. Two-sided Fisher; must not be significant before id orders are pooled.
+    order = defaultdict(lambda: defaultdict(list))
+    for (t, np_, ids), v in cells.items():
+        la, lb = np_.split("/")
+        if la == lb:
+            continue
+        a_id, b_id = map(int, ids[1:].split("n"))
+        low = la if a_id < b_id else lb
+        order[(t, nat_class(np_))][low] += v
+    rows_o = [(k, g) for k, g in sorted(order.items()) if len(g) == 2]
+    if rows_o:
+        print("\nId-order independence: two-sided Fisher, lower-id label A vs lower-id label B")
+        for (t, cl), g in rows_o:
+            (l1, v1), (l2, v2) = sorted(g.items())
+            k1, k2 = sum(r["ok"] for r in v1), sum(r["ok"] for r in v2)
+            p = fisher_exact([[k1, len(v1) - k1], [k2, len(v2) - k2]])[1]
+            print(f"  {t:<12}{cl:<18} lower={l1:<8} {k1:>3}/{len(v1):<3}  lower={l2:<8} {k2:>3}/{len(v2):<3}  p={p:.3g}")
+
     # H4 proper (DESIGN §1): one-sided Fisher, TCP succeeds less often than QUIC, per NAT-pair class.
     # Pools both initiator directions and id orders; under v4 run the order test (--compare/ids) first.
     quic = [t for t in ("quic-multi", "quic-single") if any(k[0] == t for k in cells)]
