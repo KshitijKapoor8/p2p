@@ -98,17 +98,24 @@ At 5% loss every arm is near 0%: the link is simply overloaded.
 - "One clue: QUIC loses about 2.5% of packets at the upload bottleneck, against 1.4% for TCP. It is pushing harder."
 - "I haven't isolated the mechanism yet, and I'm not claiming one."
 
-### 8. Result 3: RTT [TONIGHT] (0:50)
-**Figures:** `1_ontime_vs_loss_by_rtt.png` (on-time vs loss in three panels: 20, 80 and 160 ms) and/or `2_gap_vs_tcp.png`.
+### 8. Result 3: RTT (0:50)
+**Figures:** `1_ontime_vs_loss_by_rtt.png` is the main one. `3_arrival_latency_cdf.png` is optional, if time allows.
 
-**Fill in:**
-- whether the QUIC − TCP gap grows with RTT (H1's second half);
-- whether QUIC-single still tracks QUIC-multi at every RTT (H3);
-- the loss level where TCP falls off, at each RTT.
+**Numbers** (600 kbps, 5 seeds per cell, all 180 runs valid, HyStart off):
+- **RTT 20 ms:** every arm plays 100% on time at every loss level up to 5%.
+- **RTT 80 ms:** every arm is at 100% up to 3.5% loss. At 5%, TCP plays 21% [12%, 30%] and both QUIC arms 100%. QUIC − TCP is +79 points [70, 88]. This is the same as the trial run (23%), which had HyStart on, so HyStart is not the cause.
+- **RTT 160 ms:** everything degrades earlier. At 2% loss:
+  - QUIC one stream: 73%;
+  - QUIC stream per chunk: 45%;
+  - TCP: 32%.
+  The gaps vs TCP are +40 [15, 66] and +13 [2, 28] points. At 3.5% and 5%, every arm is below 5%.
+- **Latency, even where on-time ties:** at RTT 80 and 2% loss all arms are at 100%, but the median chunk arrives 0.72 s after publish with QUIC and 1.11 s with TCP. The 95th percentiles are 1.3 s and 2.2 s.
 
-**Already known:** in the one pre-flight run at 160 ms and 5% loss, TCP played only 3% on time.
-
-**Say:** "Higher RTT means each retransmission costs more, so if head-of-line blocking mattered it should show most here."
+**Say:**
+- "Higher RTT moves the cliff to lower loss rates for everyone."
+- "QUIC's advantage shows up in a band just before the cliff. At low RTT nobody struggles; far past the cliff, everybody fails."
+- "Single-stream QUIC is again at least as good as stream-per-chunk at every RTT."
+- "And even when on-time playback is tied, QUIC delivers chunks about 35% sooner."
 
 ### 9. Result 4: NAT traversal (0:50)
 **Figures:** `5_nat_traversal.png` and `6_punch_time.png`.
@@ -129,12 +136,12 @@ At 5% loss every arm is near 0%: the link is simply overloaded.
 **On slide, caveats:**
 - An emulated network with 10 peers and random loss only (no bursty loss yet).
 - One QUIC stack (quinn) vs one TCP stack (Linux). "QUIC" here means quinn.
-- HyStart: Linux TCP has it and quinn doesn't. It was disabled for tonight's run [confirm it was 0 in `results/quick-core-logs/provenance.txt`]. The trial runs had it on.
+- HyStart: Linux TCP has it and quinn doesn't. It was off for the RTT sweep (recorded) and on for the trial runs; the TCP result at 80 ms and 5% loss was the same either way (21% vs 23%).
 - 5–10 seeds per cell.
 
 **On slide, takeaways:**
-1. Under loss QUIC massively outperforms TCP for P2P live streaming: 100% vs 23% on time at 5% loss.
-2. The gain is **not** from per-chunk streams. A single QUIC stream does as well or better, so head-of-line blocking isn't the bottleneck here.
+1. QUIC beats TCP in a band of loss × RTT just before the network's breaking point. At 80 ms and 5% loss it plays 100% vs 21% on time. At 160 ms and 2% loss it is +13 to +40 points. Even when both play everything, QUIC delivers chunks sooner.
+2. The gain is **not** from per-chunk streams. A single QUIC stream does as well or better at every RTT, so head-of-line blocking isn't the bottleneck here (H3 rejected). The gap doesn't grow steadily with loss and RTT either: it peaks, then vanishes when everything fails (H1 only partly supported).
 3. QUIC sets up connections through NATs about 1.5 RTT faster, and NAT traversal succeeds or fails the same way for both.
 
 **Future work:** isolate the mechanism (swap loss-recovery settings, use BBR on both), bursty loss, larger swarms.

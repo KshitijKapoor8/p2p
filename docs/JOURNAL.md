@@ -749,3 +749,29 @@ The chain is `netlab/chains/h4-v4-20261128.sh`; status, natverify and logs are i
 - Those cells (n3n1, n1n3, n1n2) have the same success counts and time distributions as later TCP cells: p50 201.6–201.7 ms, p99 234–235 ms, the same as eim/eim-adf at the end of the TCP block. There is no sign of contention, so the cells are not marked.
 
 **M75 gate.** At 3686285 + docs (crates unchanged since 53a0bd9): `cargo test --workspace` gives 142 passed, 0 failed; clippy `-D warnings` exits 0; the analysis pytest gives 3 passed.
+
+## 2026-11-29: Quick core sweep results (180/180 valid)
+
+- **Run.** `results/quick-core`, chain status all EXIT 0 (07:38 to 14:13Z). Provenance: HEAD 5857454, clean, the 53a0bd9 build. `tcp_cubic.hystart=0` both at launch and at the end, so HyStart was off for the TCP arm (THREATS #28 addressed for this sweep). There are no INVALID runs, and CPU peaks are ≤ 0.05 in the samples checked.
+- **On-time, H1 and H2.**
+  - **H2 is supported at every RTT.** At 0% loss every paired difference is exactly 0, with the CI inside ±2 pp.
+  - **H1 ("higher") holds in only two cells:**
+    - RTT 80 / 5%: QUIC-multi − TCP = +79.0 pp [70.4, 87.7];
+    - RTT 160 / 2%: +12.8 pp [1.6, 28.1].
+  - In every other loss cell the gap is 0. That covers RTT 20 at all losses, RTT 80 up to 3.5%, and RTT 160 at 3.5% and 5%, where every arm is below 5% on time.
+  - **H1 "grows with loss and RTT" is not supported.** The gap is non-monotone: it appears in a band just before the throughput cliff, and the cliff moves to lower loss as RTT grows. The pre-registered OLS slope test is not meaningful on this shape and is not reported as support.
+- **H3 is rejected again.**
+  - QUIC-single − TCP = +79.0 at 80/5%, the same as multi.
+  - At 160/2% it is +40.4 [14.9, 65.8], larger than multi's +12.8.
+  - So the advantage does not come from removing HoL blocking. This extends the mini-sweep finding (multi < single at 1200k/2%) to the RTT axis.
+- **HyStart check.** TCP at 80/5% is 0.210 here with HyStart off, against 0.231 in the mini-sweep with HyStart on (different binary, n = 5 vs 10). HyStart does not explain TCP's collapse.
+- **Latency (M5b, steady state, 2% loss).** Median chunk arrival delay, in seconds:
+
+  | RTT | QUIC-multi | QUIC-single | TCP |
+  |---|---|---|---|
+  | 20 ms | 0.41 | 0.41 | 0.45 |
+  | 80 ms | 0.72 | 0.73 | 1.11 |
+  | 160 ms | 3.19 | 3.03 | 5.90 |
+
+  At 80 ms, where on-time is tied at 1.0, QUIC still delivers chunks ~35% sooner (p95: 1.31 s vs 2.18 s).
+- **Not done.** No mechanism analysis yet. The candidates are loss recovery (quinn vs Linux RACK/TLP), pacing (quinn paces, Linux Cubic without fq does not) and the uplink-drop asymmetry (THREATS #27). Bursty loss, BBR and larger N are also not run. n = 5 per cell.
