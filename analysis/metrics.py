@@ -30,6 +30,11 @@ class PeerMetrics:
     data_bytes_unique: int
     dup_bytes: int
     handshake_s: list[float]  # M9
+    # Warm-up values, reported next to M3/M9 (review m75 B1): chunks published, stalls and control
+    # messages before ss_start.
+    in_order_warm: float = float("nan")
+    stall_warm_s: float = 0.0
+    ctrl_lat_warm_s: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -46,6 +51,8 @@ class RunMetrics:
     invalid: list[str]
     cpu_peak: float
     tbf_drop_rate: float = float("nan")  # bottleneck (tbf) drops / packets offered (review m75 B2)
+    tbf_drop_up: float = float("nan")  # access uplinks (b<i>, up_mbps / src_up_mbps)
+    tbf_drop_down: float = float("nan")  # access downlinks (a<i>, down_mbps)
     peers: list[PeerMetrics] = field(default_factory=list)
 
     @property
@@ -55,6 +62,11 @@ class RunMetrics:
     def pct(self, attr: str, q: float) -> float:
         v = [x for p in self.peers for x in getattr(p, attr)]
         return float(np.percentile(v, q)) if v else float("nan")
+
+    def mean(self, attr: str) -> float:
+        v = [getattr(p, attr) for p in self.peers]
+        v = [x for x in v if not np.isnan(x)]
+        return float(np.mean(v)) if v else float("nan")
 
     @property
     def stall_ratio(self) -> float:
@@ -91,16 +103,18 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
     run_end = next((e["t"] for e in evs if e["ev"] == "run_end"), end)
     # Steady-state window (review m75 B1): every metric except M3/M9 excludes the warm-up.
     ss_start = join + int(WARMUP_S * NS)
-    in_ss = lambda seq: ss_start <= pub(seq) <= end - delta  # noqa: E731
+    ss_end = end - delta
+    in_ss = lambda seq: ss_start <= pub(seq) <= ss_end  # noqa: E731
 
     rx: dict[int, int] = {}
     order: list[int] = []
+    order_warm: list[int] = []
     hop_delay: dict[int, list[float]] = {}
-    ctrl_lat, hs = [], []
+    ctrl_lat, ctrl_lat_warm, hs = [], [], []
     dup_bytes = uniq = 0
     play: dict[int, int] = {}
     stall_open = None
-    stalls, stall_ns = 0, 0
+    stalls, stall_ns, stall_warm_ns = 0, 0, 0
     play_start = None
     stall_end_of_stream = None
     for e in evs:
@@ -113,13 +127,18 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
                 continue
             if s not in rx:
                 rx[s] = e["t"]
+                if pub(s) < ss_start:
+                    order_warm.append(s)
                 if in_ss(s):
                     order.append(s)
                     uniq += e["size"]
                     hop_delay.setdefault(e["hop"], []).append((e["t"] - e["pub_ns"]) / NS)
         elif ev == "ctrl_rx" and e["type"] in ("request", "buffermap"):  # M7 per DESIGN §8
-            if e["sent_ns"] >= ss_start:  # sent in steady state (JOURNAL 2026-11-28, M7 pre-join)
-                ctrl_lat.append((e["t"] - e["sent_ns"]) / NS)
+            lat = (e["t"] - e["sent_ns"]) / NS
+            if ss_start <= e["sent_ns"] <= ss_end:  # sent in steady state (JOURNAL 2026-11-28; m75 B1)
+                ctrl_lat.append(lat)
+            elif e["sent_ns"] < ss_start:
+                ctrl_lat_warm.append(lat)
         elif ev == "conn_up" and e["initiator"]:  # M9: dial side only (review N5)
             hs.append(e["handshake_ns"] / NS)
         elif ev == "play_start":
@@ -132,6 +151,7 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
                 continue
             stall_open = e["t"]
         elif ev == "stall_end" and stall_open is not None:
+            stall_warm_ns += max(0, min(e["t"], ss_start) - stall_open)
             a = max(stall_open, ss_start)  # clip stalls to the steady-state window
             if e["t"] > a:
                 stalls += 1  # stall overlapping the window counts once
@@ -146,19 +166,25 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
     deadline_slack = delta + int(slack_s * NS)
     ok = sum(1 for s in counted if s in rx and rx[s] <= pub(s) + deadline_slack)
 
-    mx, inord, dist = -1, 0, []
-    for s in order:
-        if s > mx:
-            inord += 1
-            mx = s
-        else:
-            dist.append(mx - s)
+    def in_order(seqs: list[int]) -> tuple[int, list[int]]:
+        mx, k, dist = -1, 0, []
+        for s in seqs:
+            if s > mx:
+                k += 1
+                mx = s
+            else:
+                dist.append(mx - s)
+        return k, dist
 
-    # M8 control bytes: delta of cumulative counters across the steady-state window.
+    inord, dist = in_order(order)
+    inord_w, _ = in_order(order_warm)
+
+    # M8 control bytes: delta of cumulative counters across [ss_start, end - Δ] (same window as the
+    # data-byte denominator; review m75 B1).
     last_bytes: dict[int, dict] = {}
     base_bytes: dict[int, int] = {}
     for e in evs:
-        if e["ev"] == "bytes":
+        if e["ev"] == "bytes" and e["t"] <= ss_end:
             last_bytes[e["neighbor"]] = e
             if e["t"] <= ss_start:
                 base_bytes[e["neighbor"]] = e["ctrl_rx"]
@@ -185,6 +211,9 @@ def peer_metrics(evs: list[dict], node: str, cfg: dict, t0: int, end: int, slack
         data_bytes_unique=uniq,
         dup_bytes=dup_bytes,
         handshake_s=hs,
+        in_order_warm=inord_w / len(order_warm) if order_warm else float("nan"),
+        stall_warm_s=stall_warm_ns / NS,
+        ctrl_lat_warm_s=ctrl_lat_warm,
     )
 
 
@@ -197,6 +226,23 @@ def src_upload(p: Path) -> int:
         if e["ev"] == "bytes":
             last[e["neighbor"]] = e
     return sum(b["data_tx"] + b["ctrl_tx"] for b in last.values())
+
+
+def tbf_split(lc: dict) -> tuple[float, float]:
+    """tbf drops / packets per direction from per-device after-before counters (review m75 B2).
+
+    Device b<i> carries node i's upload (rate up_mbps, src_up_mbps for node 0), a<i> its download.
+    """
+    before = {d["dev"]: d for d in lc.get("before", [])}
+    acc = {"b": [0, 0], "a": [0, 0]}
+    for d in lc.get("after", []):
+        b0 = before.get(d["dev"], {})
+        k = d["dev"][0]
+        if k in acc:
+            acc[k][0] += d["tbf_dropped"] - b0.get("tbf_dropped", 0)
+            acc[k][1] += d["netem_sent_pkts"] - b0.get("netem_sent_pkts", 0)
+    f = lambda x: x[0] / x[1] if x[1] else float("nan")  # noqa: E731
+    return f(acc["b"]), f(acc["a"])
 
 
 def load_run(d: Path, slack_s: float = 0.0) -> RunMetrics:
@@ -217,6 +263,7 @@ def load_run(d: Path, slack_s: float = 0.0) -> RunMetrics:
         tbf_drop_rate=(lc["tbf_dropped"] / lc["packets"]) if (lc := m.get("loss_check")) and lc.get("packets")
         else float("nan"),
     )
+    r.tbf_drop_up, r.tbf_drop_down = tbf_split(m.get("loss_check") or {})
     # Peer event logs only: NAT runs also write p<i>.punch.jsonl (setup-phase attempt reports).
     for f in sorted(x for x in d.glob("p*.jsonl") if x.name[1:-6].isdigit()):
         evs = load_events(f)

@@ -49,7 +49,11 @@ def main() -> None:
             "ctrl_lat_p95_ms": 1000 * r.pct("ctrl_lat_s", 95),
             "handshake_p50_ms": 1000 * r.pct("handshake_s", 50),
             "overhead": r.overhead, "src_upload_MB": r.src_upload_bytes / 1e6,
-            "topology": r.topology, "tbf_drop_pct": 100 * r.tbf_drop_rate, "cpu_peak": r.cpu_peak, "invalid": "; ".join(r.invalid),
+            "topology": r.topology, "tbf_drop_pct": 100 * r.tbf_drop_rate,
+            "tbf_drop_up_pct": 100 * r.tbf_drop_up, "tbf_drop_down_pct": 100 * r.tbf_drop_down,
+            # Warm-up values next to M3/M9 (review m75 B1); steady-state metrics exclude them.
+            "warm_in_order": r.mean("in_order_warm"), "warm_stall_s": r.mean("stall_warm_s"),
+            "warm_ctrl_lat_p95_ms": 1000 * r.pct("ctrl_lat_warm_s", 95), "cpu_peak": r.cpu_peak, "invalid": "; ".join(r.invalid),
         })
     with (OUT / "runs.csv").open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -77,6 +81,11 @@ def main() -> None:
             summary.append({"kbps": c[0], "loss": c[1], "rtt": c[2], "burst": c[3], "arm": t, "n": len(v),
                             "on_time": m, "lo": lo, "hi": hi, "diff_vs_tcp": dm,
                             "diff_lo": dlo, "diff_hi": dhi})
+            tb = {k: [100 * getattr(x[t], f) for (cc, _), x in by.items() if cc == c and t in x]
+                  for k, f in (("tbf", "tbf_drop_rate"), ("tbf_up", "tbf_drop_up"), ("tbf_down", "tbf_drop_down"))}
+            for k, vv in tb.items():  # per-arm bottleneck drops next to M1 (review m75 B2)
+                summary[-1].update({f"{k}_pct_mean": np.mean(vv) if vv else np.nan,
+                                    f"{k}_pct_min": min(vv, default=np.nan), f"{k}_pct_max": max(vv, default=np.nan)})
             ds = f"{dm:+.4f} [{dlo:+.4f}, {dhi:+.4f}]" if t != "tcp" else "-"
             print(f"{str(c):<26}{t:<18}{len(v):>3}  {m:.4f} [{lo:.4f}, {hi:.4f}]   {ds}")
     if summary:
@@ -86,12 +95,12 @@ def main() -> None:
             w.writerows(summary)
 
     # Bottleneck (tbf) drop rate per arm per cell, reported next to M1 (review m75 B2).
-    print(f"\n{'cell':<26}{'arm':<18}  tbf drop % mean [min, max]")
-    for c in cells:
-        for t in arms:
-            v = [100 * x[t].tbf_drop_rate for (cc, _), x in by.items() if cc == c and t in x]
-            if v:
-                print(f"{str(c):<26}{t:<18}  {np.mean(v):.2f} [{min(v):.2f}, {max(v):.2f}]")
+    print(f"\n{'cell':<26}{'arm':<18}  tbf drop % mean [min, max]       uplink    downlink")
+    for s in summary:
+        if not np.isnan(s["tbf_pct_mean"]):
+            c = (s["kbps"], s["loss"], s["rtt"], s["burst"])
+            print(f"{str(c):<26}{s['arm']:<18}  {s['tbf_pct_mean']:.2f} [{s['tbf_pct_min']:.2f}, {s['tbf_pct_max']:.2f}]"
+                  f"     {s['tbf_up_pct_mean']:.2f}      {s['tbf_down_pct_mean']:.2f}")
 
     # Paired contrasts for H1/H3 (review N6): multi-tcp, single-tcp, multi-single, multi-rr.
     contrasts = [("quic-multi", "tcp"), ("quic-single", "tcp"), ("quic-multi", "quic-single"),

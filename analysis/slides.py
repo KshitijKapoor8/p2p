@@ -174,7 +174,7 @@ def fig_h4(roots: list[Path]) -> None:
         cells = load_punch(root)
         # Pool per NAT-pair class (unordered pair) and transport.
         pool = defaultdict(list)
-        for (t, np_), v in cells.items():
+        for (t, np_, _), v in cells.items():
             pool[(t, "/".join(sorted(np_.split("/"))))] += v
         classes = sorted({c for _, c in pool}, key=lambda c: (c.count("edm"), c))
         ts = [t for t in ["quic-multi", "tcp", "quic-single"] if any(k[0] == t for k in pool)]
@@ -220,7 +220,7 @@ def fig_h4(roots: list[Path]) -> None:
     for i, t in enumerate(ts):
         c, _, name = STYLE[t]
         for gi, (_, f) in enumerate(groups):
-            d = [r["ms"] for (tt, p), v in cells.items() if tt == t and f(p) for r in v if "ms" in r]
+            d = [r["ms"] for (tt, p, _), v in cells.items() if tt == t and f(p) for r in v if "ms" in r]
             if not d:
                 continue
             y = gi + (i - (len(ts) - 1) / 2) * w

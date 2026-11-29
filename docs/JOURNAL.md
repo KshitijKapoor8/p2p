@@ -673,3 +673,32 @@ The user is leaving the machine on overnight. Steps run in order; per-step logs 
 - **Alternatives considered.**
   - A 30 s stream with more seeds: rejected. The warm-up and Δ would leave only ~19 s of steady state.
   - Keeping 1200 kbps: rejected, because it is the throughput cliff and not HoL.
+
+## 2026-11-28 (evening): M75 closure re-review: fixes for B1, B2, B3 and R-B7
+
+The re-review (`docs/reviews/m75.md`, "Closure re-review") closed B4, B5 and B6 and left B1, B2, B3 and a new R-B7 open. The fixes:
+
+- **B1** (`analysis/metrics.py`):
+  - M7 now counts only control messages sent in `[ss_start, end − Δ]`, and the M8 control-byte delta is taken over the same window as its data denominator.
+  - Warm-up values (in-order fraction, stall seconds, control p95) are reported in `runs.csv` as `warm_*`.
+  - `analysis/tests/test_metrics.py` uses a synthetic peer log to check exclusion of warm-up chunks, duplicates, control messages and stalls, clipping of a straddling stall, and the tail bound. 3 tests pass (`uv run --project analysis --with pytest pytest analysis/tests -q`).
+- **B2** (`metrics.py`, `plots.py`):
+  - `summary.csv` carries the per-arm tbf drop % (mean, min and max), overall and split into uplink (`b<i>`) and downlink (`a<i>`) from the per-device after − before counters. `runs.csv` has the same split.
+  - The reviewer's fix-it called `a<i>` the uplink. The manifests show the opposite: `b<i>` is shaped at up_mbps or src_up_mbps (4 or 8 Mbit) and `a<i>` at down_mbps (20 Mbit).
+  - **Finding:** in the pooled mini-sweep, every tbf drop is on the uplinks; the downlinks show 0.00% in every cell. At 600k/0%, uplink drops are QUIC ≈ 2.5% and TCP 1.4%. So the asymmetry (THREATS #27) lives entirely at the 4 Mbit upload bottleneck.
+- **B3** (`analysis/punch.py`):
+  - Prints initiator, target and both-sides k/n per (transport, NAT pair, node ids).
+  - Attempts present on only one side now count as disagreements; they were previously dropped.
+  - Computes the pre-registered H4 test: one-sided Fisher, TCP < QUIC per NAT-pair class.
+  - Cells are keyed by node ids, so the two id orders are no longer pooled silently (R-N5).
+  - On h4-v3-loss5 the H4 test gives p = 1 in every class: TCP is never below QUIC.
+- **R-B7:**
+  - `punch-matrix.sh` records `bin_git_sha`, the commit the binary was built from, found by scanning it for 40-hex strings that are commits.
+  - It derives `tiebreak` from that SHA (v2 if ac4cf55 is an ancestor); `TIEBREAK` overrides.
+  - `punch.py` prints the rule per root, and treats a missing field as v1.
+  - **Labels:** `h4-punch*`, `h4-relay`, `h4-v3-loss0` and `h4-v3-loss5` are all **tie-break v1**. `h4-v4-*` is v2, and `h4-v3b-*` (old-rule control, 6901387 binary) is v1.
+  - The H4 v4 chain started before this commit, so the v4 manifests use the derivation and v3b sets `TIEBREAK=v1` explicitly.
+- **Non-blocking:**
+  - **R-N1:** B4's natverify ran with map `1:eim 2:edm 3:eim-eif 4:eim 5:edm 6:eim-adf`, not the H4 v3 map. This is accepted because the gateways come from a per-type template indexed only by node. The v4 run did a same-map natverify (ALL PASS, `results/h4v4-logs/natverify.txt`).
+  - **R-N2 correction:** the one-sided Fisher p for 95/100 vs 100/100 is **0.030**, not ≈0.06; that value belongs to 56/60 vs 60/60. The conclusion "consistent with, not demonstrated" stands, since the pre/post comparison was not a pre-registered test.
+  - **R-N7:** the overnight chain's binary check no longer uses `grep -q` under pipefail.

@@ -15,7 +15,7 @@ st wait-mini 0
 # 1. Preserve the mini-sweep binary (87ad37e) before any rebuild.
 mkdir -p target-mini
 cp -p target/release/p2ps-harness target-mini/p2ps-harness
-strings target-mini/p2ps-harness | grep -q 87ad37e4fe80cb7817bf22f46f0e7b11b5e5a16c; st keep-87ad37e-binary $?
+n=$(strings target-mini/p2ps-harness | grep -c 87ad37e4fe80cb7817bf22f46f0e7b11b5e5a16c); [[ $n -gt 0 ]]; st keep-87ad37e-binary $?  # no grep -q under pipefail (SIGPIPE, m75 R-N7)
 OLD=target-mini/p2ps-harness
 
 # 2. Re-run the CPU-INVALID mini cell, all 4 arms, same binary.
