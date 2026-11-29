@@ -120,7 +120,8 @@ At 5% loss every arm is near 0%: the link is simply overloaded.
 - Connection setup including TLS, at RTT 80 ms:
   - QUIC: 82 ms (1.0 RTT) between cone NATs, 122 ms (1.5 RTT) with a symmetric NAT.
   - TCP: 202 ms (2.5 RTT).
-- [If H4 v4 is in by then: the fairness fix to the tie-break rule, and that success no longer depends on peer id order.]
+- **The testing caught a protocol bug.** Under the old rule, when both peers connect at once, one of them must keep one connection and drop the other (the "tie-break"). That rule made a symmetric NAT paired with a full-cone or address-filtering NAT fail 0/20 whenever the symmetric side happened to have the higher peer id. The fixed rule (v2) gives 20/20 in both id orders at 0% loss, so success no longer depends on id order (Fisher p = 1).
+- **Open issue, if asked:** at 5% loss the v2 rule sometimes ends with the two sides disagreeing. QUIC cone↔symmetric drops to 69/80 vs TCP's 80/80. The cause is still being investigated.
 
 **Say:** "NAT type decides success, not the transport. QUIC's real win here is setup time: about one and a half fewer round trips."
 
