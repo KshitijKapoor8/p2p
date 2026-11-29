@@ -635,3 +635,22 @@ The user is leaving the machine on overnight. Steps run in order; per-step logs 
   - T10: the existing punch, relay and edges suites pass unchanged, apart from `&t` replacing `&*t` at the call sites.
 - **Flakiness:** 20 consecutive runs each of `tiebreak`, `punch`, `relay` and `edges` (pinned to 2 cores at nice 19 while the chain ran): 80/80 passed, 0 failures. T8 counts with the same seeds vary from run to run because of timing near the tie. Over the 20 runs, quic-multi adopted by grace in 0–3 of 50 pairs, quic-single in 5–7 and tcp in 6 every time. Both branches occurred in every run except 3 quic-multi runs, which kept L's dial in all 50 pairs.
 - **Next.** The pre-registered H4 v4 plan above (natverify first), with a binary built from a clean tree that contains these commits.
+
+## 2026-11-28 (overnight): Chain results so far; tie-break v2 merged; H4 v3 baseline (tie-break v1)
+- **Chain steps** (`results/overnight-logs/status.txt`):
+  - `keep-87ad37e-binary` EXIT 141 is a **false alarm**: SIGPIPE from `strings | grep -q` under pipefail. Verified by hand: the copy is byte-identical to the sweep binary and contains the full 87ad37e SHA. Fix the script before reuse; it was not edited while running.
+  - mini-rerun: 4/4 valid, on-time 1.0 for all arms.
+  - **M75 B6 closed:** clean tree at 6901387 → release build, workspace tests and clippy all EXIT 0; `smoke-rtt20` valid, on-time 1.0, cpu 3.9%.
+  - **M75 B4 closed:** natverify ALL PASS, raw JSON `results/netlab-natverify/natverify-20261128T065501Z.json`.
+- **H4 v3 (tie-break v1)** in `results/h4-v3-loss{0,5}`, with provenance manifests. Cone–sym pairs run with both initiators, but the EDM node (3) always has the lower id, so this baseline does **not** test id order (v4 adds nodes 7 and 8 for that).
+  - At 0%: TCP = QUIC in every cell. All EIM-family and edm↔{eif, adf} pairs succeed 20/20 in both initiator directions. eim↔edm and edm/edm fail 0/20 and relay 20/20. No disagreements.
+    - Times (max side): QUIC 82 ms (eim-family) / 122 ms (with EDM); TCP 202 ms. p99 up to 235 ms.
+  - At 5%: success rates are again identical, except two QUIC events.
+    - edm/eim-eif 19/20 with 1 disagreement; that attempt also did not relay (0/1).
+    - edm/edm relayed 19/20.
+    - Both are single events (Fisher vs TCP is not significant). Recorded, not explained.
+- **Tie-break v2 merged** by fast-forward (421a6e1..69a34c7) after the H4 v3 steps finished. The branch changes only rendezvous/transport code, `punch-matrix.sh` and docs, none of which the still-running mini-s6-10 step uses (it runs the preserved 87ad37e binary).
+  - Implementer: 142 tests pass; tiebreak, punch, relay and edges suites 20/20 each.
+  - Deviations noted by the implementer: T6 on TCP; `grace_adopt` also true for zero-wait adoption; H sends no HELLO on a late dial; accepted-after-return connections are now closed after LOSER_GRACE (this was a bug).
+  - **New threat:** the TCP IP-fallback assumes H's SYN comes from the IP the rendezvous saw. A NAT without IP pairing would break TCP but not QUIC.
+- **Procedure note.** Commits trigger the clippy hook *outside* my CPU pinning (the hook runs in the harness, not as a child of my command). So no commits while an experiment runs. 6901387 was committed while the mini-sweep was on its last run, so that run's CPU validity must be checked (plots.py flags it automatically).
