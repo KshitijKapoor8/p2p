@@ -654,3 +654,22 @@ The user is leaving the machine on overnight. Steps run in order; per-step logs 
   - Deviations noted by the implementer: T6 on TCP; `grace_adopt` also true for zero-wait adoption; H sends no HELLO on a late dial; accepted-after-return connections are now closed after LOSER_GRACE (this was a bug).
   - **New threat:** the TCP IP-fallback assumes H's SYN comes from the IP the rendezvous saw. A NAT without IP pairing would break TCP but not QUIC.
 - **Procedure note.** Commits trigger the clippy hook *outside* my CPU pinning (the hook runs in the harness, not as a child of my command). So no commits while an experiment runs. 6901387 was committed while the mini-sweep was on its last run, so that run's CPU validity must be checked (plots.py flags it automatically).
+
+## 2026-11-28 (evening): Quick core sweep for the presentation, replacing the 900-run core sweep
+
+- **What.** The user presents on Tuesday morning and has one ~9 h overnight window. The full core sweep (900 runs, ~33 h) does not fit. `configs/sweeps/quick-core.toml`: 3 arms (quic-multi, quic-single, tcp) × 600 kbps × loss {0, 2, 3.5, 5}% × RTT {20, 80, 160} ms × random × seeds 1–5 = 180 runs of 120 s streams. At the mini-sweep's measured ~131 s per run that is ~6.6 h. It runs via `netlab/chains/quick-core-20261128.sh` after the H4 v4 chain.
+- **Why this grid.**
+  - The mini-sweep (RTT 80 only) already shows that 600 kbps is the load at which loss separates the arms without saturating every arm; at 1200 kbps all arms fall to ~0 at 5%.
+  - The missing dimension for the research question is RTT, so RTT gets 3 levels.
+  - 3.5% is added because the mini data show the TCP cliff lies between 2% and 5%.
+  - quic-single stays (the mandatory H3 ablation). quic-multi-rr is dropped: it is a scheduler variant, and the mini-sweep already characterises it.
+- **Consequences.**
+  - n = 5 per cell, not 10. H1's "grows with RTT" OLS test becomes feasible but weakly powered.
+  - Bursty loss, BBR and larger swarms are not run, and are reported as future work.
+  - RTT 80 cells overlap the mini-sweep but use a different binary (HEAD vs 87ad37e). They are reported separately, not pooled.
+- **Pre-flight.** `configs/smoke-rtt160.toml` (tcp, 160 ms, 5%, 30 s): valid, CPU peak 0.15, measured path loss 4.97%. On-time was 0.029: TCP already collapses in the hardest cell.
+- **HyStart (THREATS #28).** It needs root. The chain records `tcp_cubic.hystart` in `results/quick-core-logs/provenance.txt`. If it is still 1, the TCP arm keeps HyStart while quinn has none, and the results carry that caveat.
+- **Figures.** `analysis/slides.py` writes `analysis/out/slides/` and prints the numbers behind every figure.
+- **Alternatives considered.**
+  - A 30 s stream with more seeds: rejected. The warm-up and Δ would leave only ~19 s of steady state.
+  - Keeping 1200 kbps: rejected, because it is the throughput cliff and not HoL.
