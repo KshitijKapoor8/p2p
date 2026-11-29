@@ -4,7 +4,7 @@
 # Rendezvous on public node 0. Each NAT pair x transport: fresh rendezvous, passive target + initiator,
 # <attempts> attempts each from fresh ports (fresh NAT mappings). Path: 80 ms RTT, PUNCH_LOSS% loss (default 0).
 # NAT labels come from P2PS_NAT ("<node>:<type> ..."); the default is the map above. PAIRS overrides
-# the pair list. The manifest records the punch tie-break rule ("tiebreak", default v2, DESIGN §7; TIEBREAK overrides).
+# the pair list. The manifest records the binary's built-from SHA and its tie-break rule (derived from that SHA, DESIGN §7; TIEBREAK overrides).
 # RELAY=1: peers fall back to the rendezvous's relay after a failed punch (--relay); the rendezvous
 # prints one "relayed" JSON line per relay session (byte accounting) when it ends or on SIGTERM.
 set -euo pipefail
@@ -15,7 +15,15 @@ python3 - "$out/manifest.json" "$bin" "$n" "$*" <<'PY'
 import hashlib, json, os, subprocess, sys, time
 out, b, n, ts = sys.argv[1:]
 g = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout.strip()
-json.dump({"kind": "punch-matrix", "tiebreak": os.environ.get("TIEBREAK", "v2"), "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+import re
+# SHA the binary was BUILT from (build.rs embeds it): 40-hex strings in the binary that are commits.
+cand = set(re.findall(rb"[0-9a-f]{40}", open(b, "rb").read()))
+bsha = sorted(c.decode() for c in cand if g("git", "cat-file", "-t", c.decode()) == "commit")
+tb = os.environ.get("TIEBREAK")
+if tb is None:
+    # v2 landed in ac4cf55: a binary built from a commit containing it is v2, otherwise v1.
+    tb = "v2" if bsha and subprocess.run(["git", "merge-base", "--is-ancestor", "ac4cf55", bsha[0]]).returncode == 0 else "v1"
+json.dump({"kind": "punch-matrix", "tiebreak": tb, "bin_git_sha": bsha, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "git_sha": g("git", "rev-parse", "HEAD"), "git_dirty": bool(g("git", "status", "--porcelain", "--", "crates", "netlab")),
            "bin": b, "bin_sha256": hashlib.sha256(open(b, "rb").read()).hexdigest(),
            "attempts": int(n), "transports": ts.split(), "nat": os.environ.get("P2PS_NAT", ""),
