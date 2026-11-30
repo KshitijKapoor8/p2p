@@ -1,19 +1,25 @@
 # Talk outline: 9 minutes, Tuesday
 
-Every number here comes from `results/` via `analysis/`. Tonight's quick-core sweep fills in the slots marked **[TONIGHT]**.
+Every number here comes from `results/` via `analysis/`. All figures are in `analysis/out/slides/`:
+- data figures: `uv run --project analysis analysis/slides.py`;
+- the two diagrams: `uv run --project analysis analysis/diagrams.py`.
 
-| # | Slide | Time |
-|---|-------|------|
-| 1 | Title and question | 0:30 |
-| 2 | Why it might matter: head-of-line blocking | 1:00 |
-| 3 | Hypotheses | 0:40 |
-| 4 | What I built | 1:00 |
-| 5 | Making it fair | 0:50 |
-| 6 | Result 1: loss | 1:15 |
-| 7 | Result 2: the ablation surprise | 1:15 |
-| 8 | Result 3: RTT [TONIGHT] | 0:50 |
-| 9 | Result 4: NAT traversal | 0:50 |
-| 10 | Caveats and takeaways | 0:50 |
+## Deck at a glance
+
+| # | Slide | Time | Visual | One-line headline |
+|---|-------|------|--------|-------------------|
+| 1 | Title and question | 0:30 | none | Does QUIC's stream multiplexing help P2P live streaming? |
+| 2 | Head-of-line blocking | 1:00 | `0a_hol_blocking.png` | In TCP one lost packet stalls later chunks; with QUIC streams it shouldn't |
+| 3 | Hypotheses | 0:40 | none (4 bullets) | Fixed before any data; H3 is the control that tests *why* |
+| 4 | What I built | 1:00 | `0b_system.png` | A real 10-peer swarm, four transports, one shared codebase |
+| 5 | Making it fair | 0:50 | none (6 bullets) | Same congestion control, same TLS, same buffers, paired seeds |
+| 6 | Result 1: loss | 1:15 | `4_ablation_by_bitrate.png` (left) | At 5% loss: QUIC 100%, TCP 23% on time |
+| 7 | Result 2: ablation | 1:15 | `4_ablation_by_bitrate.png` (right) | QUIC with *one* stream wins too, so it isn't multiplexing (H3 rejected) |
+| 8 | Result 3: RTT | 0:50 | `1_ontime_vs_loss_by_rtt.png` (+ `3_arrival_latency_cdf.png`) | QUIC helps in a band just before the cliff, and delivers ~35% sooner |
+| 9 | Result 4: NAT traversal | 0:50 | `5_nat_traversal.png`, `6_punch_time.png` | NAT type decides success, not transport; QUIC connects 1.5 RTT faster |
+| 10 | Caveats and takeaways | 0:50 | none (3 takeaways) | QUIC helps a lot, but not for the textbook reason |
+
+The times add up to exactly 9:00, so there is no slack. If you run long, cut the latency CDF on slide 8 and the punch-time figure on slide 9 first.
 
 ---
 
@@ -23,7 +29,7 @@ Every number here comes from `results/` via `analysis/`. Tonight's quick-core sw
 **Say:** "Live-streaming swarms send video between viewers. Every peer is downloading and uploading at once, over lossy home links. QUIC was designed partly to fix one specific TCP problem. I wanted to measure whether that fix actually matters here."
 
 ### 2. Why it might matter: head-of-line blocking (1:00)
-**On slide:** a diagram of the two designs.
+**Figure:** `analysis/out/slides/0a_hol_blocking.png`.
 - **TCP:** chunks 5, 6, 7 travel in one ordered byte stream. One lost packet in chunk 5 holds back 6 and 7 until it is retransmitted.
 - **QUIC, stream per chunk:** each chunk has its own stream, so a loss in chunk 5 only delays chunk 5.
 
@@ -39,7 +45,7 @@ Every number here comes from `results/` via `analysis/`. Tonight's quick-core sw
 **Say:** "H3 is the important one. It separates 'QUIC helps' from 'multiplexing is why QUIC helps'."
 
 ### 4. What I built (1:00)
-**On slide:** the system diagram (source, 10 peers, 4 neighbours each, rendezvous/relay) and the bullets:
+**Figure:** `analysis/out/slides/0b_system.png`. It already shows most of these bullets, so keep the slide text short:
 - A Rust mesh-pull overlay. 1-second chunks, a 6 s playout deadline, and a deadline-first scheduler that also favours rare chunks.
 - Four transport arms, all behind one interface:
   - QUIC with a stream per chunk;
