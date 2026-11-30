@@ -21,6 +21,73 @@ Every number here comes from `results/` via `analysis/`. All figures are in `ana
 
 The times add up to exactly 9:00, so there is no slack. If you run long, cut the latency CDF on slide 8 and the punch-time figure on slide 9 first.
 
+## Slide text (paste-ready)
+
+Short bullets for the slides themselves. The detailed numbers and what to say are in the per-slide sections below.
+
+**1. Does QUIC's stream multiplexing help P2P live streaming?**
+- Mesh P2P live streaming: every viewer downloads and uploads at once
+- Question: how much does a QUIC stream per chunk improve on-time playback vs TCP?
+- And how do packet loss and round-trip time change that?
+
+**2. Why it might matter: head-of-line blocking** (`0a_hol_blocking.png`)
+- TCP delivers bytes strictly in order: one lost packet stalls every later chunk
+- QUIC with a stream per chunk: a loss only delays its own chunk
+- Live video has deadlines, so a stalled chunk can miss playback
+
+**3. Hypotheses (fixed before any data)**
+- H1: Under loss, QUIC per-chunk beats TCP, and the gap grows with loss and RTT
+- H2: With no loss, they are indistinguishable
+- H3: The gain comes from per-chunk streams, so single-stream QUIC ≈ TCP (the control)
+- H4: NAT type decides hole-punching success; TCP punches less reliably
+
+**4. What I built** (`0b_system.png`)
+- Rust mesh-pull overlay: 10 peers, 4 neighbours, 1 s chunks, 6 s deadline
+- 4 transports behind one interface: QUIC per chunk, QUIC round-robin, QUIC one stream, TCP + TLS 1.3
+- NAT traversal: rendezvous, hole punching for both transports, relay fallback
+- Linux-namespace testbed: delay, random loss, 4/20 Mbit/s links, 4 NAT types
+
+**5. Making it fair**
+- Same congestion control (Cubic) and the same TLS 1.3 cipher suite
+- TCP_NODELAY on; equal 4 MB buffers
+- Identical peer and scheduler code; only the transport changes
+- Paired runs: same seed ⇒ same graph, joins and loss pattern
+- Warm-up excluded; connection setup reported separately
+
+**6. Result 1: loss** (`4_ablation_by_bitrate.png`, left; RTT 80 ms, 10 runs per point)
+- 0% and 2% loss: every arm plays 100% on time (H2 ✓)
+- 5% loss: QUIC 100% vs TCP 23%
+- But single-stream QUIC is just as good…
+
+**7. Result 2: the surprise** (`4_ablation_by_bitrate.png`, right; 1.2 Mbit/s, 2% loss)
+- QUIC, one stream: 62% on time
+- QUIC, stream per chunk: 27%
+- TCP: 18%
+- ⇒ The advantage is not from per-chunk streams (H3 rejected)
+- It is likely from QUIC's loss recovery and sending behaviour; not yet isolated
+
+**8. Result 3: RTT** (`1_ontime_vs_loss_by_rtt.png`; 180 runs, all valid)
+- 20 ms: everyone 100% on time, even at 5% loss
+- 80 ms, 5% loss: QUIC 100% vs TCP 21%
+- 160 ms, 2% loss: QUIC one stream 73%, per chunk 45%, TCP 32%
+- Past the cliff (160 ms, ≥3.5% loss): everyone fails
+- Even when tied, QUIC chunks arrive ~35% sooner (0.72 s vs 1.11 s median)
+
+**9. Result 4: NAT traversal** (`5_nat_traversal.png`, `6_punch_time.png`)
+- NAT type decides success, not the transport: TCP = QUIC (H4's "TCP worse" not supported)
+- Symmetric NAT + port-restricted: direct fails for both; the relay rescues every attempt
+- QUIC connects in 1–1.5 RTT vs TCP's 2.5 RTT
+- Testing found a tie-break bug (success depended on peer id); fixed
+
+**10. Takeaways**
+- QUIC beats TCP in a band just before the network breaks: 100% vs 21% at 80 ms and 5% loss
+- Not because of per-chunk streams: single-stream QUIC does as well or better
+- QUIC also connects through NATs faster; success rates are the same
+- Caveats: emulated network, 10 peers, random loss only, one QUIC stack (quinn)
+- Next: isolate the mechanism (loss recovery, BBR), bursty loss, larger swarms
+
+---
+
 ---
 
 ### 1. Title and question (0:30)
