@@ -132,7 +132,7 @@ So going from TCP to per-chunk QUIC gains about 9 points, but going from per-chu
 
 *(Skip if running long.)* My explanation is that many streams split the bandwidth across several chunks at once, so they all finish later, which is why round-robin does the worst.
 
-That means my third hypothesis is **rejected**: the benefit isn't coming from removing head-of-line blocking.
+So the benefit **isn't** coming from removing head-of-line blocking, even though that was the whole reason I expected QUIC to win.
 
 ---
 
@@ -162,7 +162,7 @@ As delay and loss go up, throughput falls, and while it's above the video bitrat
 
 QUIC wins in between, where TCP falls below that line first.
 
-That means my first hypothesis is only **partly supported**, because QUIC does win under loss, but the gap doesn't keep growing like I predicted.
+So QUIC does win under loss, but the gap doesn't keep growing with loss and delay like I expected.
 
 It peaks and then disappears.
 
@@ -171,7 +171,7 @@ It peaks and then disappears.
 ---
 
 ## 9 · Result 3: NAT traversal
-⏱ 0:50 · be here by **7:40**
+⏱ 1:05 · be here by **7:55**
 ▶ *Figure: `5_nat_traversal.png`.*
 
 Real peers sit behind home routers, so I implemented hole punching for both transports, where both peers reach out at the same moment so their routers let each other in.
@@ -186,7 +186,7 @@ Cone routers keep the same public port for every destination, so the other peer 
 
 At zero loss, every pair where punching can work connects **100%** of the time with both transports, and the pairs that can't fail for both, with the relay picking up every one.
 
-The statistical test for TCP being worse gives a **p-value of 1**, so my fourth hypothesis isn't supported, because the router type decides the outcome, not the transport.
+A statistical test finds no evidence that TCP does any worse, with a **p-value of 1**, so the router type decides the outcome, not the transport.
 
 ▶ *Right panel.*
 
@@ -194,22 +194,14 @@ On the right, at five percent loss, QUIC dips on a few pairs.
 
 That's actually a bug in my own logic for deciding which connection to keep when both sides dial at once, rather than anything about QUIC, and it's still open.
 
----
+▶ *Optional: show `6_punch_time.png` as a small inset.*
 
-## 10 · Result 3: connection setup
-⏱ 0:30 · be here by **8:10**
-▶ *Figure: `6_punch_time.png`.*
-
-Where QUIC clearly does win is setup time.
-
-QUIC combines its connection and encryption handshakes, so it connects in about one round trip, **82 milliseconds** here, while TCP has to finish its own handshake before TLS can start, which takes about two and a half round trips, or **202 milliseconds**.
-
-It's small next to a six-second buffer, but it's paid on every new connection.
+And when a direct connection does work, QUIC is faster to set up: it connects in about one round trip, around **82 milliseconds** here, while TCP with TLS takes about two and a half, around **202 milliseconds**, because QUIC combines its connection and encryption handshakes.
 
 ---
 
-## 11 · Takeaways
-⏱ 0:50 · be here by **9:00**
+## 10 · Takeaways
+⏱ 0:50 · be here by **8:45**
 
 So, coming back to the question of how much per-chunk multiplexing helps: in this system it doesn't really help at all, and under heavy load it actually makes things worse.
 
