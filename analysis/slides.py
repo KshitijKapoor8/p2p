@@ -42,6 +42,13 @@ plt.rcParams.update({
 })
 
 
+def legend_below(fig, ax) -> None:
+    """One legend under the whole figure, so it can never cover data."""
+    h, l = ax.get_legend_handles_labels()
+    fig.legend(h, l, frameon=False, loc="lower center", ncol=len(l), bbox_to_anchor=(0.5, 0.0))
+    fig.tight_layout(rect=(0, 0.11, 1, 1))
+
+
 def cell_series(runs, arm, key, x_of):
     """{x: (mean, lo, hi, n)} of on-time for one arm, grouped by x_of(run) within key(run)."""
     g = defaultdict(list)
@@ -81,11 +88,10 @@ def fig_core(core: Path) -> None:
             for x, (m, lo, hi, n) in cell_series(runs, t, lambda r, rtt=rtt: r.rtt == rtt, lambda r: r.loss).items():
                 print(f"  rtt {rtt:>3} loss {x:>4} {t:<12} {m:.3f} [{lo:.3f}, {hi:.3f}] n={n}")
     axes[0][0].set_ylabel("chunks played on time")
-    axes[0][-1].legend(loc="lower left", frameon=False)
     kbps = sorted({r.bitrate // 1000 for r in runs})
     fig.suptitle(f"On-time playback vs loss and RTT ({'/'.join(map(str, kbps))} kbps, 10 peers)", color=TEXT)
-    fig.tight_layout()
-    fig.savefig(OUT / "1_ontime_vs_loss_by_rtt.png")
+    legend_below(fig, axes[0][-1])
+    fig.savefig(OUT / "1_ontime_vs_loss_by_rtt.png", bbox_inches="tight")
     plt.close(fig)
 
     # Paired gap QUIC-multi - TCP and QUIC-single - TCP vs loss, one line per RTT.
@@ -113,9 +119,8 @@ def fig_core(core: Path) -> None:
         ax.set_title(f"{STYLE[arm][2]} minus TCP", color=TEXT)
         ax.set_xlabel("random packet loss (%)")
     axes[0].set_ylabel("on-time gap (percentage points)")
-    axes[1].legend(frameon=False, loc="upper left")
-    fig.tight_layout()
-    fig.savefig(OUT / "2_gap_vs_tcp.png")
+    legend_below(fig, axes[1])
+    fig.savefig(OUT / "2_gap_vs_tcp.png", bbox_inches="tight")
     plt.close(fig)
 
     # Arrival latency (rx - pub) CDF per arm at the hardest cell where TCP still delivers.
@@ -134,9 +139,8 @@ def fig_core(core: Path) -> None:
         ax.set_xlabel("chunk arrival delay after publish (s)")
         ax.set_xlim(left=0)
     axes[0][0].set_ylabel("fraction of chunks")
-    axes[0][-1].legend(frameon=False, loc="lower right")
-    fig.tight_layout()
-    fig.savefig(OUT / "3_arrival_latency_cdf.png")
+    legend_below(fig, axes[0][-1])
+    fig.savefig(OUT / "3_arrival_latency_cdf.png", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -157,10 +161,9 @@ def fig_mini(mini: Path) -> None:
             for x, (m, lo, hi, n) in cell_series(runs, t, lambda r, br=br: r.bitrate == br, lambda r: r.loss).items():
                 print(f"  {br // 1000:>5}k loss {x:>4} {t:<14} {m:.3f} [{lo:.3f}, {hi:.3f}] n={n}")
     axes[0][0].set_ylabel("chunks played on time")
-    axes[0][-1].legend(frameon=False, loc="upper right")
     fig.suptitle("Stream-per-chunk vs one stream vs TCP (RTT 80 ms, 10 seeds)", color=TEXT)
-    fig.tight_layout()
-    fig.savefig(OUT / "4_ablation_by_bitrate.png")
+    legend_below(fig, axes[0][-1])
+    fig.savefig(OUT / "4_ablation_by_bitrate.png", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -208,7 +211,7 @@ def fig_h4(roots: list[Path]) -> None:
     fig.subplots_adjust(bottom=0.2)
     fig.suptitle("NAT traversal: hole punching vs NAT pair (eim = cone, edm = symmetric)", color=TEXT)
     fig.tight_layout(rect=(0, 0.07, 1, 1))
-    fig.savefig(OUT / "5_nat_traversal.png")
+    fig.savefig(OUT / "5_nat_traversal.png", bbox_inches="tight")
     plt.close(fig)
 
     # Time to connect (max of the two sides), successful direct punches, 0%-loss root.
@@ -232,10 +235,9 @@ def fig_h4(roots: list[Path]) -> None:
     ax.set_xlabel("median time to direct connection (ms), path RTT 80 ms")
     ax.set_xlim(0, 340)
     ax.grid(axis="y", visible=False)
-    ax.legend(frameon=False, loc="center right", fontsize=11)
     ax.set_title("Connection setup through NATs (incl. TLS handshake)", color=TEXT)
-    fig.tight_layout()
-    fig.savefig(OUT / "6_punch_time.png")
+    legend_below(fig, ax)
+    fig.savefig(OUT / "6_punch_time.png", bbox_inches="tight")
     plt.close(fig)
 
 
