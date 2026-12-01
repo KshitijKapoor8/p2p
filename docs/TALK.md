@@ -11,8 +11,8 @@ Every number here comes from `results/` via `analysis/`. All figures are in `ana
 | 1 | Title and question | 0:30 | none | Does QUIC's stream multiplexing help P2P live streaming? |
 | 2 | Head-of-line blocking | 1:00 | `0a_hol_blocking.png` | In TCP one lost packet stalls later chunks; with QUIC streams it shouldn't |
 | 3 | Hypotheses | 0:40 | none (4 bullets) | Fixed before any data; H3 is the control that tests *why* |
-| 4 | What I built | 1:00 | `0b_system.png` | A real 10-peer swarm, four transports, one shared codebase |
-| 5 | Making it fair | 0:50 | none (6 bullets) | Same congestion control, same TLS, same buffers, paired seeds |
+| 4 | The P2P design | 1:10 | `0c_p2p_design.png` | Peers advertise what they have, pull what's due next, and re-serve it |
+| 5 | Testbed and fairness | 0:40 | `0b_system.png` | A real 10-peer swarm per run; only the transport changes |
 | 6 | Result 1: loss | 1:15 | `4_ablation_by_bitrate.png` (left) | At 5% loss: QUIC 100%, TCP 23% on time |
 | 7 | Result 2: ablation | 1:15 | `4_ablation_by_bitrate.png` (right) | QUIC with *one* stream wins too, so it isn't multiplexing (H3 rejected) |
 | 8 | Result 3: RTT | 0:50 | `1_ontime_vs_loss_by_rtt.png` (+ `3_arrival_latency_cdf.png`) | QUIC helps in a band just before the cliff, and delivers ~35% sooner |
@@ -41,18 +41,18 @@ Short bullets for the slides themselves. The detailed numbers and what to say ar
 - H3: The gain comes from per-chunk streams, so single-stream QUIC ≈ TCP (the control)
 - H4: NAT type decides hole-punching success; TCP punches less reliably
 
-**4. What I built** (`0b_system.png`)
-- Rust mesh-pull overlay: 10 peers, 4 neighbours, 1 s chunks, 6 s deadline
-- 4 transports behind one interface: QUIC per chunk, QUIC round-robin, QUIC one stream, TCP + TLS 1.3
-- NAT traversal: rendezvous, hole punching for both transports, relay fallback
-- Linux-namespace testbed: delay, random loss, 4/20 Mbit/s links, 4 NAT types
+**4. The P2P design** (`0c_p2p_design.png`)
+- Video is cut into 1 s chunks; each must arrive within 6 s or it stalls playback
+- Every peer tells its 4 neighbours what it has (buffer map, every 250 ms)
+- It pulls what it's missing: urgent chunks first, then the rarest ones
+- Then it re-serves them: every viewer is also an uploader
+- Only how a CHUNK travels changes between transports
 
-**5. Making it fair**
-- Same congestion control (Cubic) and the same TLS 1.3 cipher suite
-- TCP_NODELAY on; equal 4 MB buffers
-- Identical peer and scheduler code; only the transport changes
-- Paired runs: same seed ⇒ same graph, joins and loss pattern
-- Warm-up excluded; connection setup reported separately
+**5. Testbed and fairness** (`0b_system.png`)
+- Each run: a real 10-peer swarm on Linux namespaces, streaming for 2 minutes
+- Controlled delay, random loss, 4/20 Mbit/s links, 4 NAT types
+- Same congestion control (Cubic), same TLS 1.3, equal 4 MB buffers, TCP_NODELAY
+- Paired runs: same seed ⇒ same graph, joins and loss pattern; warm-up excluded
 
 **6. Result 1: loss** (`4_ablation_by_bitrate.png`, left; RTT 80 ms, 10 runs per point)
 - 0% and 2% loss: every arm plays 100% on time (H2 ✓)
@@ -111,32 +111,21 @@ Short bullets for the slides themselves. The detailed numbers and what to say ar
 
 **Say:** "H3 is the important one. It separates 'QUIC helps' from 'multiplexing is why QUIC helps'."
 
-### 4. What I built (1:00)
-**Figure:** `analysis/out/slides/0b_system.png`. It already shows most of these bullets, so keep the slide text short:
-- A Rust mesh-pull overlay. 1-second chunks, a 6 s playout deadline, and a deadline-first scheduler that also favours rare chunks.
-- Four transport arms, all behind one interface:
-  - QUIC with a stream per chunk;
-  - QUIC stream per chunk with round-robin sending;
-  - QUIC with one stream;
-  - TCP + TLS 1.3.
-- NAT traversal: a rendezvous server, simultaneous-open hole punching for both transports, and a relay fallback.
-- The testbed is Linux network namespaces:
-  - netem adds delay and random loss;
-  - access links are capped at 4 Mbit/s up and 20 Mbit/s down;
-  - nftables emulates four NAT behaviours.
+### 4. The P2P design (1:10)
+**Figure:** `analysis/out/slides/0c_p2p_design.png`. Walk through it top to bottom.
 
-**Say:** "Each run is a real 10-peer swarm on one machine, streaming for two minutes. Every run is logged, and invalid runs are flagged, not deleted."
+**Say:**
+- "Here's how the streaming system itself works. The source cuts live video into 1-second chunks. Each peer is connected to 4 neighbours, and every chunk has a deadline: it must arrive within 6 seconds of being made, or playback stalls."
+- *(Point at the strip.)* "This is one peer's buffer. It's playing chunk 22. It has some of the upcoming chunks and is missing others. Every quarter second, neighbours swap a **buffer map**: a list of what they hold."
+- "The scheduler decides what to ask for next. For the 3 chunks about to play, it's **earliest deadline first**: here, chunk 24. For the rest, it's **rarest first**, the chunks fewest neighbours have, so they spread through the swarm."
+- *(Point at the protocol.)* "It sends a REQUEST to the least busy neighbour that has it, gets the CHUNK back, then announces HAVE so it can serve that chunk to others. Every viewer is also an uploader. That's what makes it P2P."
+- "If a neighbour doesn't answer in 3 seconds, it asks someone else. Peers find each other through a rendezvous server, which also helps them punch through home routers and relays traffic if that fails."
+- "**The key point for this study:** all of this logic is identical for every transport. The only thing that changes is step 3, how a chunk travels: its own QUIC stream, a shared QUIC stream, or TCP."
 
-### 5. Making it fair (0:50)
-**On slide:**
-- Same congestion control on both (Cubic).
-- Same TLS 1.3 cipher suite, with no resumption or 0-RTT.
-- TCP_NODELAY on. Socket and flow-control buffers are equal (4 MB).
-- The peer and scheduler code is identical; only the transport changes.
-- Runs are paired: the same seed gives the same overlay graph, the same join times and the same loss pattern.
-- The first 5 s of warm-up is excluded. Connection setup is reported separately.
+### 5. Testbed and fairness (0:40)
+**Figure:** `analysis/out/slides/0b_system.png`.
 
-**Say:** "Most QUIC-vs-TCP comparisons are really comparisons of two whole stacks. I held everything I could constant, and I'll come back to what I couldn't."
+**Say:** "Every run is a real 10-peer swarm, each peer in its own Linux network namespace, streaming for two minutes. I control the delay, the loss, and the link speeds: 4 megabit up, 20 down, like home internet. To make it fair, both transports use the same congestion control, Cubic, the same TLS 1.3 encryption and the same buffer sizes. Runs are paired: the same seed gives every transport the same neighbour graph, the same join times and the same loss pattern. The one thing I can't equalise is the implementation itself, quinn vs the Linux kernel, so that's a caveat I'll come back to."
 
 ### 6. Result 1: loss (1:15)
 **Figure:** `analysis/out/slides/4_ablation_by_bitrate.png`, left panel (600 kbps).

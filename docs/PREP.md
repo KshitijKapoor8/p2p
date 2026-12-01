@@ -19,6 +19,27 @@
 - **Packet loss:** the % of packets that just disappear (0%, 2%, 3.5%, 5%). Bad Wi-Fi or mobile might be 1–5%.
 - **RTT (round-trip time):** how long a message takes to get there and back (20, 80, 160 ms). Same city is about 20 ms; across continents is about 160 ms.
 
+## Part 1b: How the P2P system works (slide 4)
+Think of each peer as running one loop, about 20 times a second:
+1. **Know what the neighbours have.** Every 250 ms each neighbour sends a **buffer map**, a short list of the chunks it holds. When it gets a new chunk it also sends a quick **HAVE** message.
+2. **Decide what's missing.** The peer looks at its **request window**: the next 10 chunks after the one playing now.
+3. **Pick what to ask for first.** The **scheduler** decides:
+   - **The 3 chunks about to play:** earliest deadline first. Get the urgent ones before they're late.
+   - **Everything else:** rarest first, meaning the chunks the fewest neighbours have. This spreads rare chunks around, so no single peer becomes a bottleneck. (This is the same idea BitTorrent uses.)
+4. **Ask someone.** It sends a REQUEST to the neighbour that has the chunk and the fewest pending requests, with at most 4 requests in flight per neighbour.
+5. **Receive it, then share it.** The CHUNK arrives, the peer stores it, and it announces HAVE so neighbours can ask it for that chunk. **Every viewer is also an uploader. That's the "P2P" part.**
+6. **If something goes wrong:** no reply within 3 s means ask a different neighbour. If a chunk is still missing when it's due, the video **stalls** until it arrives. Chunks are never skipped.
+
+**Joining:** a **rendezvous server** gives each peer its neighbours, tells peers each other's addresses so they can hole-punch through home routers, and relays the traffic if punching fails. In the main experiment the neighbour graph is fixed by the seed, so every transport gets the identical graph.
+
+**Why this design matters for the research:** steps 1–6 are the same code for every transport. Only *how the CHUNK in step 5 travels* changes: its own QUIC stream, one shared QUIC stream, or TCP. So any difference in results comes from the transport, not from the P2P logic.
+
+**Design questions you might get:**
+- **"Why pull instead of push?"** "With pull, each peer asks for exactly what it's missing, so there are no duplicates, and it adapts to which neighbours are fast. Push is faster when everything is stable but wastes bandwidth on duplicates. Pull is the standard for mesh streaming."
+- **"Why a mesh instead of a tree?"** "In a tree, if one parent leaves or is slow, everyone below it loses the stream. In a mesh every peer has 4 neighbours, so it can get any chunk from whoever has it."
+- **"Why mix deadline-first and rarest-first?"** "Deadline-first alone means everyone fetches the same urgent chunk from the same few peers. Rarest-first alone can let urgent chunks miss their deadline. The mix covers both: urgent first, then spread the rest."
+- **"Is it real video?"** "No. The chunks are filler bytes with realistic sizes (600 or 1200 kbit/s), and playback is simulated: if a chunk is missing at its play time, that counts as a stall. For transport comparisons only the sizes and timing matter."
+
 ## Part 2: What I compared (the four "arms")
 An *arm* is one version of the experiment.
 1. **QUIC, stream per chunk:** the design being tested. Each chunk gets its own lane.

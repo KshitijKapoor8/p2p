@@ -1,4 +1,4 @@
-"""Explanatory diagrams for the talk (no data): head-of-line blocking and the system/testbed.
+"""Explanatory diagrams for the talk (no data): head-of-line blocking, the system/testbed, and the peer design.
 
 uv run --project analysis analysis/diagrams.py  ->  analysis/out/slides/0a_hol_blocking.png, 0b_system.png
 """
@@ -150,8 +150,100 @@ def system():
     plt.close(fig)
 
 
+def p2p():
+    """How one peer works: its buffer, the scheduler's choice, and the pull protocol."""
+    fig, ax = plt.subplots(figsize=(14, 8.4))
+    fig.subplots_adjust(0, 0, 1, 1)
+    ax.set_xlim(0, 14)
+    ax.set_ylim(0, 8.4)
+    ax.axis("off")
+    HELD, PLAYED, MISS = PKT, "#eeeeee", "white"
+
+    # --- top: peer A's buffer ---------------------------------------------------------------------
+    ax.text(0.2, 8.25, "Inside one peer: its buffer, and what it asks for next", ha="left", va="top",
+            fontsize=17, fontweight="bold", color=TEXT)
+    seqs = list(range(20, 33))
+    state = {20: "played", 21: "played", 22: "held", 23: "held", 24: "urgent", 25: "held", 26: "miss",
+             27: "miss", 28: "held", 29: "miss", 30: "miss", 31: "future", 32: "future"}
+    x0, sw, y0, sh = 1.0, 0.92, 5.95, 0.8
+    xs = {q: x0 + i * sw for i, q in enumerate(seqs)}
+    for q in seqs:
+        st = state[q]
+        fc = {"played": PLAYED, "held": HELD}.get(st, MISS)
+        ec = {"urgent": LOST, "miss": MUTED, "future": LINE}.get(st, "#7a9cc6")
+        ls = {"urgent": "--", "miss": "--", "future": ":"}.get(st, "-")
+        ax.add_patch(Rectangle((xs[q], y0), sw - 0.08, sh, fc=fc, ec=ec, lw=2.2 if st == "urgent" else 1.3, ls=ls))
+        ax.text(xs[q] + (sw - 0.08) / 2, y0 + sh / 2, str(q), ha="center", va="center", fontsize=13,
+                color=MUTED if st in ("played", "future") else TEXT,
+                fontweight="bold" if st == "urgent" else "normal")
+    ax.text(0.85, y0 + sh / 2, "chunk", ha="right", va="center", fontsize=11, color=MUTED)
+    # playhead
+    px = xs[22] + (sw - 0.08) / 2
+    arrow(ax, (px, y0 + sh + 0.55), (px, y0 + sh + 0.05), color=TEXT, lw=2)
+    ax.text(px, y0 + sh + 0.6, "playing now", ha="center", va="bottom", fontsize=12, color=TEXT)
+
+    def bracket(a, b, y, label, color, up=False):
+        xa, xb = xs[a] + 0.04, xs[b] + sw - 0.12
+        d = 0.15 if up else -0.15
+        ax.plot([xa, xa, xb, xb], [y - d, y, y, y - d], color=color, lw=1.8)
+        ax.text((xa + xb) / 2, y + (0.08 if up else -0.1), label, ha="center", va="bottom" if up else "top",
+                fontsize=11.5, color=color, fontweight="bold")
+
+    bracket(23, 32, y0 + sh + 0.3, "request window: the next 10 chunks", MUTED, up=True)
+    bracket(23, 25, y0 - 0.2, "next 3 to play:\nearliest deadline first", LOST)
+    bracket(26, 30, y0 - 0.2, "the rest: rarest first\n(fewest neighbours have it)", QUIC)
+    ax.text(xs[24] + (sw - 0.08) / 2, y0 - 0.95, "\u2192 ask for 24 now", ha="center", va="top", fontsize=12,
+            color=LOST, fontweight="bold")
+    # key
+    kx, ky = 13.3, y0 + sh - 0.05
+    for i, (lbl, fc, ec, ls) in enumerate([("have it", HELD, "#7a9cc6", "-"), ("missing", MISS, MUTED, "--"),
+                                            ("already played", PLAYED, "#7a9cc6", "-"), ("not made yet", MISS, LINE, ":")]):
+        yy = ky - i * 0.36
+        ax.add_patch(Rectangle((kx - 0.05, yy - 0.12), 0.26, 0.24, fc=fc, ec=ec, ls=ls, lw=1.2))
+        ax.text(kx + 0.3, yy, lbl, ha="left", va="center", fontsize=10.5, color=TEXT)
+    ax.set_xlim(0, 15.0)
+
+    # --- bottom left: the pull protocol -----------------------------------------------------------
+    ax.text(0.2, 3.65, "The pull protocol between two neighbours", ha="left", va="top", fontsize=15,
+            fontweight="bold", color=TEXT)
+    ax_, bx = 1.5, 6.9
+    for x, name in ((ax_, "Peer A"), (bx, "Neighbour B")):
+        box(ax, x - 0.75, 2.75, 1.5, 0.5, ec=QUIC, lw=2)
+        ax.text(x, 3.0, name, ha="center", va="center", fontsize=12.5, color=TEXT)
+        ax.plot([x, x], [2.75, 0.25], color=LINE, lw=1.5, ls="--")
+    msgs = [(bx, ax_, "BUFFERMAP: \u201cI have 18\u201330\u201d  (every 250 ms)"),
+            (ax_, bx, "REQUEST 24"),
+            (bx, ax_, "CHUNK 24  (the only step that differs by transport)"),
+            (ax_, bx, "HAVE 24  (to every neighbour: now A can serve it)")]
+    for i, (a, b, lbl) in enumerate(msgs):
+        y = 2.35 - i * 0.62
+        arrow(ax, (a, y - 0.1), (b, y - 0.1), color=TCP if i == 2 else MUTED, lw=2)
+        ax.text((ax_ + bx) / 2, y - 0.02, lbl, ha="center", va="bottom", fontsize=11.5, color=TEXT)
+        ax.add_patch(plt.Circle((ax_ - 1.05, y - 0.1), 0.17, fc=TEXT, ec=TEXT))
+        ax.text(ax_ - 1.05, y - 0.1, str(i + 1), ha="center", va="center", fontsize=10, color="white")
+
+    # --- bottom right: the rules ------------------------------------------------------------------
+    rx = 8.4
+    box(ax, rx, 0.2, 6.0, 3.45, fc="#f7f9fc", ec=LINE)
+    ax.text(rx + 0.2, 3.5, "Rules every peer follows", ha="left", va="top", fontsize=14, fontweight="bold", color=TEXT)
+    rules = ["Ask the neighbour with the fewest pending requests\n(at most 4 requests in flight per neighbour)",
+             "No reply within 3 s \u2192 ask a different neighbour",
+             "Still missing when it's due \u2192 the video stalls\n(chunks are never skipped)",
+             "Everyone re-serves what they have: viewers are uploaders",
+             "Joining: a rendezvous server assigns 4 neighbours,\nhelps hole-punch through NATs, relays if that fails"]
+    y = 2.95
+    for r in rules:
+        ax.text(rx + 0.25, y, "\u2022", ha="left", va="top", fontsize=12, color=TEXT)
+        ax.text(rx + 0.5, y, r, ha="left", va="top", fontsize=11.5, color=TEXT, linespacing=1.25)
+        y -= 0.2 + 0.24 * (r.count("\n") + 1)
+
+    fig.savefig(OUT / "0c_p2p_design.png", bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     hol()
     system()
-    print("wrote", OUT / "0a_hol_blocking.png", OUT / "0b_system.png")
+    p2p()
+    print("wrote", OUT / "0a_hol_blocking.png", OUT / "0b_system.png", OUT / "0c_p2p_design.png")
