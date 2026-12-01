@@ -133,6 +133,9 @@ This roughly lines up with where the cliff appeared.
 **"Is this a fair comparison? QUIC and TCP are different stacks."**
 "I held everything I could equal: congestion control, encryption, buffers, Nagle off, identical application code, and paired seeds. What I can't equalise is the implementation itself: quinn vs the Linux kernel. That's why I say 'quinn vs Linux TCP', and why isolating the mechanism is the next step."
 
+**"Why QUIC? Why not just use plain UDP?"**
+"QUIC *is* built on UDP. It's UDP plus everything you'd otherwise have to build yourself: re-sending lost packets, congestion control, encryption, and streams. With raw UDP I'd be inventing my own protocol, and the comparison would test my protocol, not QUIC. A homemade protocol without congestion control could also 'win' just by flooding the network, which isn't a fair comparison. And interestingly, my results suggest QUIC's advantage comes from exactly those layers on top of UDP, especially loss recovery. Systems like WebRTC do use plain UDP for media, but they accept losing data and hide the gaps in the video. That's a different design, and a good comparison for future work."
+
 **"Why emulation instead of real networks?"**
 "Repeatability. Every arm sees the exact same delay and loss pattern. On the real internet conditions change between runs."
 
