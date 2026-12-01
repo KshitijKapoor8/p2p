@@ -13,9 +13,9 @@ My research question: how much does per-chunk QUIC stream multiplexing improve p
 Concretely, continuity is the **on-time ratio**: the fraction of chunks that arrive before their playback deadline. Latency is how long a chunk takes to reach a peer after the source publishes it.
 
 ## Slide 3: Motivation (0:45)
-Traditional live streaming is client–server: the platform sends every viewer their own copy, so egress bandwidth, and cost, scale linearly with the audience. A single origin is also a single point of failure and an easy target for blocking.
+Traditional live streaming is client–server, so bandwidth and cost scale linearly with the audience, and a single origin is easy to block.
 
-Peer-to-peer fixes that by having viewers forward chunks to each other. Every viewer contributes upload bandwidth, so capacity grows with the audience, and there's no single server to take down.
+Peer-to-peer fixes that: viewers forward chunks to each other, so capacity grows with the audience and there's no single server to take down.
 
 But most deployed P2P streaming systems were built on TCP, and TCP's delivery model is a poor fit for deadline-driven traffic.
 
@@ -34,7 +34,7 @@ I built the system from scratch in Rust, on tokio, quinn for QUIC, and rustls fo
 
 Every 250 milliseconds each peer sends its neighbours a **buffer map**, a bitmap of which chunks it holds. It looks at a ten-chunk request window ahead of the playhead and uses a hybrid scheduler: **earliest deadline first** for the three chunks closest to playing, and **rarest first** for the rest, so scarce chunks spread through the swarm. It requests from the least-loaded neighbour that has the chunk, with at most four requests in flight per neighbour, and re-requests elsewhere after three seconds. Once it has a chunk, it announces it and serves it to others.
 
-The rendezvous server handles signalling: it exchanges addresses, coordinates hole punching through NATs, and falls back to relaying when punching fails.
+A rendezvous server coordinates NAT hole punching and relays when punching fails.
 
 *[Point at the right side.]*
 All of the peer logic is generic over one transport interface, so every arm runs literally the same code; only the transport implementation changes. I compared QUIC with a new stream per chunk, QUIC with a single stream, and TCP with TLS 1.3. The single-stream QUIC arm is the control: it's the full QUIC stack with head-of-line blocking put back in. If per-chunk streams are really the reason QUIC wins, that arm should look like TCP.
@@ -42,12 +42,7 @@ All of the peer logic is generic over one transport interface, so every arm runs
 ## Slide 6: Testbed and fairness (0:50)
 Each run is a real ten-peer swarm streaming for two minutes. Every node gets its own Linux network namespace. netem adds delay and random loss, tbf caps each access link at 4 megabits up and 20 down, and nftables emulates four NAT behaviours.
 
-For fairness:
-- Both arms use Cubic congestion control, with the same initial window.
-- Both use the same TLS 1.3 cipher suite, with no resumption or 0-RTT.
-- Buffers and flow-control windows are an equal 4 MB, TCP_NODELAY is on, and ECN and segmentation offloads are off.
-- Runs are paired by seed, so every arm sees the same overlay graph, the same join times and the same loss pattern.
-- The first five seconds of warm-up are excluded, and connection setup is measured separately.
+For fairness, both arms use Cubic with the same initial window, the same TLS 1.3 cipher suite, equal 4 MB buffers, and TCP_NODELAY. Runs are paired by seed, so every arm sees the same graph, join times and loss pattern. Warm-up is excluded, and connection setup is measured separately.
 
 The main sweep was 180 runs: 3 transports, 4 loss rates, 3 RTTs, 5 seeds, all valid. Every point I'll show has a bootstrapped 95% confidence interval.
 
@@ -89,13 +84,13 @@ Latency shows the same thing even where on-time ratios tie. At 80 milliseconds a
 
 Peers sit behind NATs, so I implemented hole punching for both transports: UDP punching for QUIC and TCP simultaneous open for TCP, coordinated by the rendezvous.
 
-NATs differ in two ways. **Mapping** is whether the public port stays the same for every destination: cone NATs keep it, symmetric NATs pick a new one per destination. **Filtering** is who's allowed back in.
+The key property is **mapping**: cone NATs keep the same public port for every destination, while symmetric NATs pick a new one per destination.
 
-At zero loss, every pair with at least one cone-mapping NAT whose filtering allows it connects 20 out of 20 times, for both transports. Symmetric paired with port-restricted, and symmetric paired with symmetric, fail for both, because the other side can't predict the port. The relay rescues every one of those attempts.
+At zero loss, most pairs connect 20 out of 20 times for both transports. Symmetric paired with port-restricted, or with another symmetric, fails for both, because the other side can't predict the port. The relay rescues all of those.
 
 Fisher's exact test gives p = 1 for "TCP punches less often". The NAT type decides success, not the transport.
 
-Testing also caught a protocol bug. When both sides dial at once, they have to agree on which connection to keep. My original tie-break rule failed whenever the symmetric side had the higher peer ID. The fixed rule succeeds in both orders at zero loss. At five percent loss it still sometimes disagrees, which is the QUIC dip on the right; that's still open.
+Testing also caught a bug in my tie-break rule for which connection to keep when both sides dial at once. It's fixed at zero loss, but at five percent it still sometimes disagrees, which is the QUIC dip on the right.
 
 ## Slide 10: Result 3: connection setup (0:30)
 *[Figure: `6_punch_time.png`.]*
@@ -116,7 +111,7 @@ QUIC does substantially improve P2P live streaming under loss, but only in a ban
 
 And it isn't because of per-chunk multiplexing. Single-stream QUIC is as good or better, so head-of-line blocking isn't the bottleneck here.
 
-The likely mechanism is loss recovery. QUIC never reuses packet numbers, so it always knows exactly what was lost. Its ACKs can report many gaps at once, where TCP's SACK covers about three. And on a timeout, QUIC sends probes without resetting its congestion window, while TCP's retransmission timeout backs off exponentially and drops it to one packet. At five percent loss TCP hits those timeouts repeatedly. I haven't isolated which factor dominates; that's the next experiment, along with BBR on both arms, bursty loss and larger swarms.
+The likely mechanism is loss recovery. QUIC never reuses packet numbers, its ACKs report many gaps at once, and on a timeout it sends probes instead of collapsing its congestion window, while TCP's retransmission timeout backs off exponentially and resets to one packet. I haven't isolated which factor dominates; that's the next experiment, along with BBR on both arms and bursty loss.
 
 The caveats: this is an emulated network with ten peers and random loss, and the comparison is specifically quinn versus Linux TCP.
 
