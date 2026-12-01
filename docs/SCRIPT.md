@@ -1,118 +1,101 @@
-# Presentation script (9 minutes, technical version)
+# Presentation script (9 minutes)
 
-Read the plain text. *[Brackets]* are cues. Sentences marked **(cut if long)** are the first to drop if you're over time.
+About 3 minutes of setup, then 6 minutes on results. *[Brackets]* are cues, not things to say.
 
 ---
 
-## Slide 1: Title (0:15)
-Hi everyone. Today I'm talking about peer-to-peer live streaming, and specifically whether QUIC's stream multiplexing makes it work better than TCP.
+## Slide 1: Title (0:10)
+Hi everyone. I'm going to talk about whether QUIC actually improves peer-to-peer live streaming, and why.
 
-## Slide 2: Research question (0:35)
-My research question: how much does per-chunk QUIC stream multiplexing improve playback continuity and latency compared with TCP in a mesh P2P live-streaming overlay, and how do packet loss and round-trip time change that benefit?
+## Slide 2: Research question (0:25)
+The question is how much per-chunk QUIC stream multiplexing improves playback continuity and latency compared with TCP, and how loss and RTT change that. My main metric is the **on-time ratio**: the percentage of chunks that arrive before their playback deadline.
 
-Concretely, continuity is the **on-time ratio**: the fraction of chunks that arrive before their playback deadline. Latency is how long a chunk takes to reach a peer after the source publishes it.
+## Slide 3: Motivation (0:30)
+Centralized streaming costs scale with every viewer, and one origin is easy to block. P2P spreads that load: viewers forward chunks to each other. But most P2P streaming systems run on TCP, and TCP has a specific problem with this kind of traffic.
 
-## Slide 3: Motivation (0:45)
-Traditional live streaming is client–server, so bandwidth and cost scale linearly with the audience, and a single origin is easy to block.
+## Slide 4: Head-of-line blocking (0:40)
+TCP delivers one in-order byte stream. If one packet from chunk 5 is lost, chunks 6 and 7 can be sitting in the receive buffer, but TCP won't release them until chunk 5 is retransmitted. That's at least a round trip. For live video with deadlines, that's exactly the wrong behaviour.
 
-Peer-to-peer fixes that: viewers forward chunks to each other, so capacity grows with the audience and there's no single server to take down.
+QUIC orders data per stream, not per connection. Give each chunk its own stream, and a loss only delays that chunk. That's the hypothesis I tested.
 
-But most deployed P2P streaming systems were built on TCP, and TCP's delivery model is a poor fit for deadline-driven traffic.
+## Slide 5: System design (0:45)
+I built a mesh-pull overlay in Rust: a source, ten peers, four neighbours each, one-second chunks and a six-second playout deadline. Peers swap buffer maps every 250 ms and request missing chunks, the most urgent first and then the rarest, and then re-serve them. A rendezvous server handles NAT hole punching and relays when that fails.
 
-## Slide 4: TCP's problem: head-of-line blocking (0:55)
-*[Point at the TCP half.]*
-TCP gives you one reliable, in-order byte stream. Say several chunks are in flight on one connection and a single packet from chunk 5 is lost. The packets for chunks 6 and 7 still arrive, but the kernel holds them in the receive buffer, because it can only hand bytes to the application in order. Nothing moves until the lost segment is retransmitted. That's at least one extra round trip, or much longer if it takes a retransmission timeout.
+The important part: all peer logic is shared, and only the transport changes. I compared per-chunk QUIC, TCP with TLS, and a control: **QUIC with a single stream**. That's QUIC with head-of-line blocking put back in. If per-chunk streams are what helps, the control should look like TCP.
 
-That's head-of-line blocking. For live streaming it's especially costly, because each chunk has a deadline, and a chunk that's fully arrived can still miss it because of someone else's loss.
+## Slide 6: Testbed and fairness (0:35)
+Each run is a real ten-peer swarm, two minutes long, in Linux network namespaces with controlled delay, loss, link rates and NAT types. Both transports use Cubic, the same TLS 1.3 suite and equal buffers, and runs are paired by seed so every arm sees the same graph and the same losses. Warm-up is excluded. All error bands are 95% confidence intervals.
 
-*[Point at the QUIC half.]*
-QUIC runs over UDP and multiplexes independent streams inside one connection. Ordering is enforced per stream, not per connection. So if each chunk gets its own stream, a loss in chunk 5 only blocks chunk 5. That's the hypothesis: per-chunk streams should beat TCP, more so as loss and RTT go up.
+---
 
-## Slide 5: System design (1:10)
-*[Point at the left side.]*
-I built the system from scratch in Rust, on tokio, quinn for QUIC, and rustls for TLS. It's a mesh-pull overlay. A source publishes one-second chunks, and ten peers each keep four neighbours. A chunk has a six-second playout deadline; if it isn't there when its turn comes, playback stalls.
-
-Every 250 milliseconds each peer sends its neighbours a **buffer map**, a bitmap of which chunks it holds. It looks at a ten-chunk request window ahead of the playhead and uses a hybrid scheduler: **earliest deadline first** for the three chunks closest to playing, and **rarest first** for the rest, so scarce chunks spread through the swarm. It requests from the least-loaded neighbour that has the chunk, with at most four requests in flight per neighbour, and re-requests elsewhere after three seconds. Once it has a chunk, it announces it and serves it to others.
-
-A rendezvous server coordinates NAT hole punching and relays when punching fails.
-
-*[Point at the right side.]*
-All of the peer logic is generic over one transport interface, so every arm runs literally the same code; only the transport implementation changes. I compared QUIC with a new stream per chunk, QUIC with a single stream, and TCP with TLS 1.3. The single-stream QUIC arm is the control: it's the full QUIC stack with head-of-line blocking put back in. If per-chunk streams are really the reason QUIC wins, that arm should look like TCP.
-
-## Slide 6: Testbed and fairness (0:50)
-Each run is a real ten-peer swarm streaming for two minutes. Every node gets its own Linux network namespace. netem adds delay and random loss, tbf caps each access link at 4 megabits up and 20 down, and nftables emulates four NAT behaviours.
-
-For fairness, both arms use Cubic with the same initial window, the same TLS 1.3 cipher suite, equal 4 MB buffers, and TCP_NODELAY. Runs are paired by seed, so every arm sees the same graph, join times and loss pattern. Warm-up is excluded, and connection setup is measured separately.
-
-The main sweep was 180 runs: 3 transports, 4 loss rates, 3 RTTs, 5 seeds, all valid. Every point I'll show has a bootstrapped 95% confidence interval.
-
-## Slide 7: Result 1: loss (1:20)
+## Slide 7: Result 1: loss (1:40)
 *[Figure: `4_ablation_by_bitrate.png`. Point at the left panel.]*
 
-This is at 80 milliseconds RTT, ten seeds per point. The x-axis is the loss rate and the y-axis is the on-time ratio.
+This is at 80 ms RTT, ten runs per point.
 
-At zero and two percent loss, every arm is at 100%. There's no measurable difference without loss, which is what I predicted.
+**First, no loss.** At zero and two percent, every arm plays 100%. So QUIC doesn't cost anything when the network is healthy, and there's no difference to find. That supports H2.
 
-At five percent, TCP collapses to 23%, with a confidence interval of 15 to 32. Both QUIC arms stay at 100%. That's a gap of about 77 percentage points.
+**Then five percent loss.** TCP drops to 23%, with a confidence interval of 15 to 32, while QUIC stays at 100%. The intervals don't come close to overlapping, so a 77-point gap is a real effect, not noise. In practice, TCP's video is frozen most of the time.
 
-But the single-stream QUIC arm, in green, is also at 100%. That's the arm that still has head-of-line blocking.
+**Now the control.** Single-stream QUIC, in green, is also at 100%. It has exactly the head-of-line blocking that per-chunk streams are supposed to fix, and it doesn't matter.
 
 *[Point at the right panel.]*
-At 1.2 megabits, closer to link capacity, it's even clearer. At two percent loss, single-stream QUIC plays 62%, per-chunk QUIC 27%, TCP 18%, and a round-robin per-chunk variant just 12%.
+At 1.2 megabits, closer to link capacity, the arms separate. At 2% loss, single-stream QUIC plays 62%, per-chunk QUIC 27%, TCP 18%, and a round-robin per-chunk variant 12%.
 
-So the ablation says the benefit isn't coming from per-chunk streams; that hypothesis is rejected. My best explanation for the ordering is that spreading bandwidth across many concurrent streams delays the completion of every chunk, while one ordered stream finishes chunks one at a time. Round-robin, which spreads the most, does the worst. **(cut if long)**
+Here's how I read that. Going from TCP to per-chunk QUIC gains about 9 points. Going from per-chunk to single-stream gains another 35. So most of QUIC's advantage comes from the QUIC stack itself, and per-chunk streams actually **cost** performance under load. My explanation is that many concurrent streams split the bandwidth, so every chunk finishes later, while one stream completes chunks one at a time. Round-robin spreads the most and does the worst, which fits.
 
-## Slide 8: Result 2: RTT (1:15)
+So H3 is rejected: the benefit is not coming from removing head-of-line blocking.
+
+What is it, then? Two things I checked. I turned off TCP's HyStart, which quinn doesn't have, and TCP still collapsed the same way. And at the upload bottleneck, QUIC sees about 2.5% drops versus 1.4% for TCP, so QUIC is sending more aggressively through loss. That points at loss recovery and congestion behaviour, which I'll come back to.
+
+## Slide 8: Result 2: RTT (1:35)
 *[Figure: `1_ontime_vs_loss_by_rtt.png`.]*
 
-Here I varied round-trip time: 20, 80 and 160 milliseconds, at 600 kilobits.
+This is the main sweep: 180 runs across three RTTs, four loss rates and three arms, all valid.
 
-At 20 milliseconds, every arm is at 100% even at five percent loss.
+At **20 ms**, every arm is at 100%, even at five percent loss. Short round trips mean fast recovery, so nothing is stressed.
 
-At 80, TCP breaks at five percent: 21% on time versus 100% for QUIC, a gap of 79 points with a confidence interval of 70 to 88.
+At **80 ms**, everything holds until five percent, then TCP falls to 21% and QUIC stays at 100%: a 79-point gap, with an interval of 70 to 88. That matches the previous slide's 23% from separate runs, so the result reproduces.
 
-At 160, the cliff moves earlier. At two percent loss, single-stream QUIC is at 73%, per-chunk QUIC at 45%, and TCP at 32%. By three and a half percent, every arm is below 5%.
+At **160 ms**, the cliff moves left. At just 2% loss, single-stream QUIC plays 73%, per-chunk QUIC 45%, and TCP 32%. The intervals are wider here because it's five seeds, but both gaps still exclude zero. By 3.5% loss, every arm is below 5%.
 
-That fits how loss-based congestion control behaves: throughput falls roughly with RTT times the square root of the loss rate. Higher RTT pushes everyone below the stream bitrate at a lower loss rate. QUIC's advantage lives in the band just before that point.
+So the pattern is a **band**. With loss-based congestion control, throughput drops as RTT and loss go up. When it's comfortably above the stream bitrate, everyone is fine. When it's below, nobody can keep up. QUIC's advantage lives in the band between, where TCP falls below the line first.
 
-So H1 is only partly supported: QUIC wins under loss, but the gap doesn't grow monotonically. It peaks and then vanishes.
+That means H1 is only partly supported. QUIC wins under loss, but the gap doesn't grow steadily with loss and RTT like I predicted. It peaks and then disappears.
 
-Latency shows the same thing even where on-time ratios tie. At 80 milliseconds and two percent loss, the median chunk arrives in 0.72 seconds with QUIC versus 1.11 with TCP, and the 95th percentile is 1.3 versus 2.2 seconds. **(cut if long)**
+And even where on-time ratios tie, QUIC is faster. At 80 ms and 2% loss, everyone plays 100%, but the median chunk arrives in 0.72 seconds with QUIC versus 1.11 with TCP, and the 95th percentile is 1.3 versus 2.2 seconds. That's margin against the deadline that a viewer doesn't see yet, but would on a worse network.
 
-## Slide 9: Result 3: NAT traversal (0:50)
+## Slide 9: Result 3: NAT traversal (1:00)
 *[Figure: `5_nat_traversal.png`.]*
 
-Peers sit behind NATs, so I implemented hole punching for both transports: UDP punching for QUIC and TCP simultaneous open for TCP, coordinated by the rendezvous.
+Each row is a pair of NAT types, with 20 punch attempts per direction.
 
-The key property is **mapping**: cone NATs keep the same public port for every destination, while symmetric NATs pick a new one per destination.
+The deciding factor is the NAT's **mapping** behaviour. Cone NATs reuse the same public port, so the other peer can aim at it. Symmetric NATs pick a new port per destination, so they can't. At zero loss, every pair that punching can work for succeeds 100% of the time with both TCP and QUIC. Symmetric paired with port-restricted, or with symmetric, fails for both, and the relay picks up every one of those.
 
-At zero loss, most pairs connect 20 out of 20 times for both transports. Symmetric paired with port-restricted, or with another symmetric, fails for both, because the other side can't predict the port. The relay rescues all of those.
+TCP versus QUIC makes no difference: Fisher's exact test gives p = 1. So H4's claim that TCP punches less reliably is not supported. The NAT type decides.
 
-Fisher's exact test gives p = 1 for "TCP punches less often". The NAT type decides success, not the transport.
+On the right, at 5% loss, QUIC dips to around 86 to 96% on some pairs while TCP stays at 100%. That's not QUIC. It's a bug in my tie-break logic, where both sides dial at once and have to agree which connection to keep. Testing both peer-ID orders is how I caught the first version of that bug, and this one is still open.
 
-Testing also caught a bug in my tie-break rule for which connection to keep when both sides dial at once. It's fixed at zero loss, but at five percent it still sometimes disagrees, which is the QUIC dip on the right.
-
-## Slide 10: Result 3: connection setup (0:30)
+## Slide 10: Result 3: connection setup (0:35)
 *[Figure: `6_punch_time.png`.]*
 
-Setup time is where QUIC clearly wins. QUIC folds the transport and TLS 1.3 handshakes into one, so it connects in 82 milliseconds at an 80 millisecond RTT, about one round trip. TCP has to finish its own handshake before TLS can even start, so it takes 202 milliseconds, about two and a half round trips. Through a symmetric NAT it's 122 versus 261.
+Where QUIC does win is setup time. QUIC combines the transport and TLS handshakes, so it connects in about one round trip: 82 ms at an 80 ms RTT. TCP needs its own handshake and then TLS, about two and a half round trips, or 202 ms. Through a symmetric NAT it's 122 versus 261.
 
-## Slide 11: Takeaways (0:55)
-*[Suggested slide text:*
-- *QUIC beats TCP in a band of loss × RTT just before the cliff: 100% vs 21–23% at 80 ms / 5%*
-- *Not from per-chunk streams: single-stream QUIC is equal or better (H3 rejected)*
-- *Likely mechanism: loss recovery (unique packet numbers, more ACK ranges, PTO vs RTO)*
-- *QUIC connects ~1.5 RTT faster; NAT success is transport-independent*
-- *Caveats: emulation, N = 10, random loss, quinn vs Linux TCP]*
+To be fair about scale, saving about 120 ms is small next to a six-second buffer. But it's paid on every new neighbour, so it adds up when peers join and leave.
 
-So, to wrap up.
+## Slide 11: Takeaways (1:05)
+*[Slide text:*
+- *Per-chunk streams: no gain over single-stream QUIC, and worse under load (H3 rejected)*
+- *QUIC overall: large gain in a band before the cliff, 100% vs 21% at 80 ms and 5% loss (H1 partial, H2 holds)*
+- *NAT success depends on NAT type, not transport (H4 not supported); QUIC connects ~1.5 RTT faster*
+- *Next: isolate loss recovery, BBR on both, bursty loss, larger swarms]*
 
-QUIC does substantially improve P2P live streaming under loss, but only in a band just before the network's breaking point.
+So, back to the question: how much does per-chunk multiplexing help? In this system, essentially not at all, and under load it hurts.
 
-And it isn't because of per-chunk multiplexing. Single-stream QUIC is as good or better, so head-of-line blocking isn't the bottleneck here.
+QUIC as a whole helps a lot, but only in a band just before the network breaks. The likely reason is loss recovery. QUIC never reuses packet numbers, so it knows exactly what was lost. Its ACKs report many gaps at once. And when it times out, it sends a probe instead of resetting its window to one packet like TCP's retransmission timeout does. I haven't isolated which of those matters most; that's the next experiment, along with BBR on both sides and bursty loss.
 
-The likely mechanism is loss recovery. QUIC never reuses packet numbers, its ACKs report many gaps at once, and on a timeout it sends probes instead of collapsing its congestion window, while TCP's retransmission timeout backs off exponentially and resets to one packet. I haven't isolated which factor dominates; that's the next experiment, along with BBR on both arms and bursty loss.
+The caveats: it's emulated, it's ten peers with random loss, and it's specifically quinn versus Linux TCP.
 
-The caveats: this is an emulated network with ten peers and random loss, and the comparison is specifically quinn versus Linux TCP.
+The practical lesson is that if you're building P2P streaming on QUIC, you get the benefit without the per-chunk stream complexity.
 
-Thank you. I'm happy to take questions.
+Thanks. I'm happy to take questions.
