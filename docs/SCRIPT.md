@@ -16,7 +16,7 @@ The reason this matters is that traditional live streaming is expensive to run. 
 ## Slide 4: Head-of-line blocking (0:50)
 That problem is head-of-line blocking. TCP delivers data as one ordered stream of bytes, so if a single packet from chunk 5 gets lost, chunks 6 and 7 can already be sitting on the receiver, but TCP won't hand them to the application until that missing packet is resent, which takes at least another round trip. In live streaming every chunk has a deadline, so a chunk that arrived perfectly can still end up late just because of someone else's loss.
 
-QUIC handles this differently, because it lets you run many independent streams inside one connection, and ordering is only enforced within each stream. So if you give every chunk its own stream, a lost packet only holds up the chunk it belongs to. So my hypothesis was that per-chunk streams should beat TCP, more and more as loss and delay go up.
+QUIC handles this differently, because it lets you run many independent streams inside one connection, and ordering is only enforced within each stream. So if you give every chunk its own stream, a lost packet only holds up the chunk it belongs to. My hypothesis was that per-chunk streams should beat TCP, more and more as loss and delay go up.
 
 ## Slide 5: System design (0:55)
 To test that, I built a mesh-pull streaming system in Rust. There's a source that publishes the video in one-second chunks, and ten peers that are each connected to four neighbours. Every quarter of a second, peers tell their neighbours which chunks they have, and each peer then requests the chunks it's missing, starting with the ones that are about to play and then the rarest ones, before passing them on to others. Each chunk has six seconds to arrive before playback stalls. A rendezvous server helps peers connect through home routers and relays traffic when it has to.
@@ -47,7 +47,7 @@ This is the main sweep, 180 runs across three round-trip times and four loss rat
 
 At 20 milliseconds, every version plays 100% even at five percent loss, because recovery is quick and nothing is under stress. At 80 milliseconds, everything holds until five percent, and then TCP falls to 21% while QUIC stays at 100%, which closely matches the 23% from the separate runs on the last slide. At 160 milliseconds, the cliff moves much earlier. At only two percent loss, single-stream QUIC plays 73%, per-chunk QUIC 45% and TCP 32%, and by three and a half percent every version is below five percent.
 
-So QUIC's advantage lives in a band. As delay and loss go up, throughput falls, and while it's above the video bitrate everyone is fine, but once it's below, nobody keeps up. QUIC wins in between, where TCP falls below that line first. So my first hypothesis is only partly supported, because QUIC does win under loss, but the gap doesn't keep growing like I predicted. It peaks and then disappears.
+So QUIC's advantage lives in a band. As delay and loss go up, throughput falls, and while it's above the video bitrate everyone is fine, but once it's below, nobody keeps up. QUIC wins in between, where TCP falls below that line first. That means my first hypothesis is only partly supported, because QUIC does win under loss, but the gap doesn't keep growing like I predicted. It peaks and then disappears.
 
 And even where everyone plays 100%, QUIC is faster: at 80 milliseconds and two percent loss, the typical chunk arrives in 0.72 seconds with QUIC versus 1.11 with TCP.
 
