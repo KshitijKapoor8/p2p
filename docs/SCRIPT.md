@@ -14,41 +14,51 @@ Today I'm going to talk about peer-to-peer live streaming, and whether switching
 ---
 
 ## 2 · Research question
-⏱ 0:30 · be here by **0:45**
+⏱ 0:25 · be here by **0:40**
 
-The question I set out to answer is how much per-chunk QUIC stream multiplexing improves playback continuity and latency compared with TCP in a P2P live-streaming system, and how packet loss and round-trip time change that benefit.
+My research question is: how much does per-chunk QUIC multiplexing improve continuity and latency when compared with TCP, for a peer-to-peer live streaming system?
 
-The main thing I measure is the **on-time ratio**, which is simply the percentage of video chunks that arrive before they're due to play.
+Along the way, I also looked at how packet loss and round-trip time change that answer.
 
 ---
 
 ## 3 · Motivation
-⏱ 0:40 · be here by **1:25**
+⏱ 0:45 · be here by **1:25**
 
-The reason this matters is that traditional live streaming is expensive to run.
+So first, let's talk about the problems with traditional live streaming.
 
-The platform sends every viewer their own copy, so the cost grows with every person who tunes in, and a single source is easy to block.
+The first is that live streaming is expensive, because the platform has to send every single viewer their own copy of the stream.
 
-Peer-to-peer streaming gets around that by having viewers pass chunks of the video along to each other, so the audience itself provides the bandwidth and there's no one server to shut down.
+It's expensive enough that a single four-hour stream, on average, actually loses money.
 
-The catch is that most of these systems were built on TCP, and TCP has a problem that's especially bad for live video.
+The second problem is that a single source is easy to block, which puts the stream at risk of censorship.
+
+So, let's decentralize.
+
+In peer-to-peer streaming, viewers relay chunks of the video to each other instead of all pulling from one server.
+
+That brings costs down significantly, because the audience itself is providing the bandwidth.
+
+It also makes censorship a much larger challenge, because there's no single server to shut down.
+
+The problem is that existing P2P systems are built on TCP, and that comes with several issues.
 
 ---
 
 ## 4 · Head-of-line blocking
 ⏱ 0:50 · be here by **2:15**
 
-That problem is **head-of-line blocking**.
+The biggest one is TCP's **head-of-line blocking**, where one lost packet stalls every later chunk.
 
-TCP delivers data as one ordered stream of bytes, so if a single packet from chunk 5 gets lost, chunks 6 and 7 can already be sitting on the receiver, but TCP won't hand them to the application until that missing packet is resent, which takes at least another round trip.
+TCP delivers data as one ordered stream of bytes, so if a single packet from chunk 5 gets lost, chunks 6 and 7 can already be sitting on the receiver, but TCP won't hand them over until that missing packet is resent, which takes at least another round trip.
 
-In live streaming every chunk has a deadline, so a chunk that arrived perfectly can still end up late just because of someone else's loss.
+That's uniquely problematic for live streaming, because only the latest data matters, and a chunk that arrived perfectly can still miss its deadline just because of someone else's loss.
 
-QUIC handles this differently, because it lets you run many independent streams inside one connection, and ordering is only enforced within each stream.
+The solution I tested is to use QUIC with one stream per chunk.
 
-So if you give every chunk its own stream, a lost packet only holds up the chunk it belongs to.
+QUIC lets you run many independent streams inside one connection, and ordering is only enforced within each stream.
 
-My hypothesis was that per-chunk streams should beat TCP, more and more as loss and delay go up.
+So with a stream per chunk, a loss only delays its own chunk, and everything else keeps flowing.
 
 ---
 
@@ -69,32 +79,36 @@ A rendezvous server helps peers connect through home routers and relays traffic 
 
 ▶ *Point at the right side of the figure.*
 
-The key design decision is that all of the peer logic is shared, so the only thing that changes between experiments is the transport underneath.
-
-I compared QUIC with a stream per chunk, TCP with TLS, and one more version that acts as a control, which is **QUIC with just a single stream**.
+Underneath each peer sits the transport, and I compared three of them: QUIC with a stream per chunk, TCP with TLS, and one more version that acts as a control, which is **QUIC with just a single stream**.
 
 That version is still QUIC, but it has TCP's head-of-line blocking put back in, so if per-chunk streams are really what makes the difference, the control should end up looking like TCP.
 
 ---
 
 ## 6 · Testbed and fairness
-⏱ 0:40 · be here by **3:45**
+⏱ 0:45 · be here by **3:50**
 
-Every run is a real ten-peer swarm streaming for two minutes, with each peer in its own Linux network namespace, so I can control the delay, packet loss, link speeds and router types exactly.
+For the testbed, each run is a real ten-peer swarm streaming for two minutes, with every peer in its own Linux network namespace.
 
-To keep the comparison fair, both transports use the same congestion control, the same TLS 1.3 encryption and the same buffer sizes.
+That lets me control the delay, the random packet loss, the link rates and the NAT types exactly.
 
-Runs are also paired, meaning the same seed gives every transport the same neighbours, the same join times and the same packet losses.
+My main metric is the **percentage of chunks that were played on time**, meaning they arrived before their playback deadline.
 
-I leave out the warm-up period, and the shaded bands on every graph are 95% confidence intervals.
+For fairness, both transports use the same congestion control, which is Cubic, and the same TLS cipher suite.
+
+The peer and scheduler code is identical, so the only thing that changes between runs is the underlying transport.
+
+Runs are also paired, so the same seed means the same neighbour graph, the same join times and the same loss pattern for every transport.
+
+And finally, I exclude the warm-up period, so connection startup doesn't skew the results.
 
 ---
 
 ## 7 · Result 1: loss
-⏱ 1:30 · be here by **5:15**
+⏱ 1:30 · be here by **5:20**
 ▶ *Figure: `4_ablation_by_bitrate.png`. Start on the left panel.*
 
-This graph is at an 80 millisecond round trip, with ten runs per point.
+This graph is at an 80 millisecond round trip, with ten runs per point, and the shaded bands are 95% confidence intervals.
 
 At zero and two percent loss, every version plays **100%** of chunks on time, so when the network is healthy there's no difference at all, which is what I expected.
 
@@ -123,7 +137,7 @@ That means my third hypothesis is **rejected**: the benefit isn't coming from re
 ---
 
 ## 8 · Result 2: RTT
-⏱ 1:30 · be here by **6:45**
+⏱ 1:30 · be here by **6:50**
 ▶ *Figure: `1_ontime_vs_loss_by_rtt.png`.*
 
 This is the main sweep, **180 runs** across three round-trip times and four loss rates, all valid.
@@ -157,7 +171,7 @@ It peaks and then disappears.
 ---
 
 ## 9 · Result 3: NAT traversal
-⏱ 0:50 · be here by **7:35**
+⏱ 0:50 · be here by **7:40**
 ▶ *Figure: `5_nat_traversal.png`.*
 
 Real peers sit behind home routers, so I implemented hole punching for both transports, where both peers reach out at the same moment so their routers let each other in.
@@ -183,7 +197,7 @@ That's actually a bug in my own logic for deciding which connection to keep when
 ---
 
 ## 10 · Result 3: connection setup
-⏱ 0:30 · be here by **8:05**
+⏱ 0:30 · be here by **8:10**
 ▶ *Figure: `6_punch_time.png`.*
 
 Where QUIC clearly does win is setup time.
@@ -195,7 +209,7 @@ It's small next to a six-second buffer, but it's paid on every new connection.
 ---
 
 ## 11 · Takeaways
-⏱ 0:50 · be here by **8:55**
+⏱ 0:50 · be here by **9:00**
 
 So, coming back to the question of how much per-chunk multiplexing helps: in this system it doesn't really help at all, and under heavy load it actually makes things worse.
 
