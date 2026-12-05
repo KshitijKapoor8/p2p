@@ -7,3 +7,10 @@ __pycache__/
 .claude/settings.local.json
 /.claude/worktrees/
 /target-*/
+
+# LaTeX build outputs
+/report/*.aux
+/report/*.bbl
+/report/*.blg
+/report/*.log
+/report/*.out

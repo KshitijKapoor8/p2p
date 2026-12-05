@@ -1,8 +1,0 @@
-# Loopback sanity across arms: every arm should reach ~100% on-time at 0 loss.
-base = "configs/smoke-loopback.toml"
-name = "smoke-loopback-arms"
-transports = ["quic-multi", "quic-single", "tcp"]
-loss_pct = [0.0]
-rtt_ms = [0]
-burst = ["random"]
-seeds = [1, 2]

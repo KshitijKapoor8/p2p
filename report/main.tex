@@ -1,0 +1,404 @@
+% The template's required first lines are below. `anonymous` is dropped
+% because a course report carries the author's name; restore it for a blind
+% submission.
+% Local fallback only: without the libertine fonts, acmart falls back to bitmap
+% fonts that microtype cannot expand. No effect where libertine is installed.
+\IfFileExists{libertine.sty}{}{\PassOptionsToPackage{expansion=false}{microtype}}
+\documentclass[sigconf, 10pt, nonacm]{acmart}
+\settopmatter{printfolios=true, printccs=false, printacmref=false}
+
+\usepackage{booktabs}
+
+\title{Does Per-Chunk QUIC Multiplexing Help Mesh P2P Live Streaming?}
+
+% TODO: confirm name and fill in the institution.
+\author{Kshitij Kapoor}
+\affiliation{%
+  \institution{University of Texas at Austin}
+  \city{Austin}
+  \country{United States}
+}
+
+\begin{abstract}
+Historically, mesh-pull peer-to-peer live streaming has been performed over TCP,
+where systems of that nature suffer from TCP's head-of-line blocking problem; one 
+lost packet stalls every chunk behind it due to TCP preserving byte order. QUIC, a newer
+innovation in transport protocols solves this issue by allowing one connection to operate
+over multiple, independent streams. In order to test this improvement, I built a mesh-pull
+streaming system in Rust with three interchangeable transports and evaluated it in an
+emulated network with congestion control, encryption, and application logic held equal.
+I found that QUIC substantially outperforms TCP under certain network conditions. However,
+the original hypothesis of QUIC streams improving was incorrect; although multi-stream QUIC
+outperformed TCP, single-stream QUIC outperformed both other transports. The advantage seems to
+come from other aspects of the QUIC stack, not from the removal of head-of-line blocking.
+\end{abstract}
+
+\begin{document}
+
+\maketitle
+
+%---------------------------------------------------------------------------
+\section{Introduction}
+
+There are several issues with traditional live streaming at scale. In the
+client-server model, the provider must upload a separate copy of the live stream
+to every single viewer. This means that the source upload grows linearly with
+the number of viewers, making traditional live streaming providers often operate
+in a deficit due to operational expenses. Moreover, a single, well-known origin
+point is prone to censorship. Peer-to-peer (P2P) live streaming addresses both problems.
+In P2P, viewers relay chunks of the stream to each other, meaning that the source upload
+no longer must grow linearly with the numner of viewers, dramatically reducing cost; the
+audience supplies the bandwidth required, and there is no singular, well-known provider
+to block or shutdown. Mesh-pull designs such as CoolStreaming~\cite{coolstreaming} and 
+PRIME~\cite{prime} and deployed systems such as PPLive~\cite{pplive} do exist; however, in practice,
+these systems suffer from large playback lags under any form of unreliable network or
+poor bandwidth.
+
+Why is that the case? One possible reason is that these systems were all built on TCP,
+and TCP is a poor fit for live media. TCP fundamentally delivers a single ordered byte
+stream, meaning it can suffer from the head-of-line (HoL) blocking issue - if one packet
+of chunk $n$ is lost, chunks $n{+}1, n{+}2, \ldots$ that have already arrived at the reciever
+cannot be delivered to the application and must wait at least one additional RTT. This
+is uniquely problematic for live streaming, as although reliability is required within
+live streamed chunks themselves, the most useful data are the most recent chunks.
+QUIC~\cite{rfc9000} multiplexes independent streams over one connection and enforces
+ordering only within a stream. Opening one stream per chunk should therefore confine
+the damage of a loss to the chunk that suffered it.
+
+The goal of this project is to answer the question: \emph{in a mesh P2P live-streaming
+overlay, how much does per-chunk QUIC stream multiplexing improve playback continuity
+and latency compared to a TCP-based design?}
+
+These are the four hypotheses that stemmed from this question:
+\begin{itemize}
+  \item[\textbf{H1}] Under packet loss, QUIC with one stream per chunk plays a larger
+        fraction of chunks on time than TCP
+  \item[\textbf{H2}] With no loss, QUIC and TCP are statistically
+        indistinguishable.
+  \item[\textbf{H3}] The benefit comes from removing HoL blocking. QUIC
+        restricted to a single ordered stream should perform no better than TCP,
+        as it would also suffer from the HoL issue.
+  \item[\textbf{H4}] Whether two peers can connect directly depends on their NAT
+        types: pairs of symmetric NATs fail and fall back to a relay for both
+        transports, and TCP simultaneous open succeeds less often than UDP hole
+        punching.
+\end{itemize}
+
+To test these, I built a transport-generic mesh-pull streaming system with
+hole punching for both QUIC and TCP (\S\ref{sec:design}) and a fair emulation
+testbed (\S\ref{sec:method}). Over 300 streaming runs, the results were mixed.
+(\S\ref{sec:eval}). H2 holds. H1 holds only in part: QUIC does beat TCP, by up
+to 79 points, but only in a narrow band of loss and RTT just before the network
+can no longer carry the stream, rather than by a gap that grows steadily. H3 is
+rejected: single-stream QUIC does as well as per-chunk streams everywhere and
+better near capacity, so the gain comes from the QUIC stack and not from removing
+HoL blocking. For H4, the NAT type does decide the outcome, but TCP punches exactly
+as often as UDP. Regardless, the P2P system seems to perform very well in the simulated
+environment when utilizing QUIC over TCP.
+
+%---------------------------------------------------------------------------
+\section{System Design}
+\label{sec:design}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.5\textwidth]{figs/0b_system.png}
+  \caption{Left: the overlay, in which a source and ten peers form a mesh of
+  degree four, with a rendezvous server for punching and relay. Right: the
+  layers each node traverses in the testbed.}
+  \label{fig:system}
+\end{figure*}
+
+My system \emph{p2ps}, is a Rust project built on tokio, quinn, and rustls.
+
+\paragraph{Overlay and pull protocol.}
+This system is built to run over an emulated network with a randomized configuration
+for testing and experiment purposes, though with some work it could be refitted to
+service real workloads. A source, the live streamer, publishes the stream in 1s chunks.
+Ten peers each keep four neighbnors, and the source publishes directly to four nodes
+(we will discuss what exactly a node is shortly). The neighbor graph is randomized.
+Every 250ms, each peer advertises a bitmap of holds to its neighbors, and learns from the
+bitmaps that are advertised to it. Using that information, the peer's scheduler picks what
+chunks to pull. I utilize a hybrid approach for this. In order to make sure chunks are played
+on time, each peer looks at the next ten chunks it must play, and requests the earliest three with
+an earliest deadline first approach. However, we also have to make sure that rarer chunks are
+propagated through the swarm. To do this, each peer also requests the rarest chunks from the
+remaining that it hopes to play in the future such that those chunks may propagate.
+Requests time out after 3 seconds, after which a peer will try a different neighbor. A chunk must
+arrive within $\Delta=6$s of publication to be considered "on time", the main metric I will be
+evaluating.
+
+\paragraph{Transports.}
+The peer is generic over a \texttt{Transport} trait, so every transport runs
+identical application code. I evaluate:
+\begin{itemize}
+  \item \textbf{QUIC-multi}: control messages on one bidirectional
+        stream, and each chunk on a fresh unidirectional stream whose priority
+        is its deadline.
+  \item \textbf{QUIC-single} (control): all traffic on one ordered
+        QUIC stream, with framing byte-identical to TCP. It shares everything
+        with QUIC-multi except multiplexing, so it reintroduces HoL blocking
+        inside an otherwise unchanged QUIC stack.
+  \item \textbf{TCP}: TLS~1.3 over TCP, one connection
+        per neighbour.
+\end{itemize}
+
+\paragraph{NAT traversal.}
+Like in any P2P system, NAT traversal is an issue. I introduce a rendezvous server
+that allows for both peers to find each other. Both peers simultaneously contact the
+server such that they may find each other. I utilize UDP hole punching for QUIC and
+TCP simultaneous open for TCP. If no direct path is established between the two peers
+after some time, the traffic will fall back to the rendezvous server which now acts
+as a relay in this instance.
+
+%---------------------------------------------------------------------------
+\section{Methodology}
+\label{sec:method}
+
+\paragraph{Testbed.}
+Every node runs in its own Linux network namespace. The nodes are connected via
+veth pairs to a core router namespace. Link conditions (packet loss, RTT, etc.)
+are applied to the emulated network in a separate, access namespace between each
+node and the core router. Each direction of an access link carries a netem qdisc
+for delay and random loss. NATs are emulated using nftables. A token bucket filter
+limits peers to 4Mbps up and 20Mbps down. The source uploads at a maximum of 8Mbps.
+
+\paragraph{Fairness controls.}
+Fairness was an important challenge here. In order to ensure that everything was fair
+between the two transports, the same congestion control algorithm (Cubic) and encryption suite
+were used. All initial state was configured in the same way, including things like the initial
+cwnd. For al transports, 4MiB socket buffers and full 1500-byte packets were used. TCP\_NODELAY
+was used with segmentation loading off. Linux's cubic utilizes HyStart and quinn (the chosen QUIC
+implementation) does not, so HyStart was disabled host-wide. As a final step for fairness, all
+runs are seeded: the graph, join times, chunk sizes, and loss generations are the exact same
+for every transport. There is one remaining place in which ensuring fairness was difficult:
+QUIC fundamentally utilizes a different loss-recovery algorithm than TCP.
+
+\paragraph{Metrics and statistics.}
+The primary metric measured is the \emph{on-time ratio}: the fraction of chunks
+that a peer has ready to deliver on time. On time is defined as the publish
+time for a chunk, $s$, where $pub(s)$ is the publish time. A chunk is on time
+if it is ready to be delivered to the application on or before $pub(s) + \Delta$,
+where $\Delta=6$s. The definition of $\Delta$ is somewhat arbitrary, but
+generally follows real-world live streaming application requirements. Each run's
+on-time ratio was averaged over its ten peers, excluding a 5\,s warm-up after each peer
+joined. Runs are paired by seed across transports, and I report means with a 95\%
+confidence intervals of the paired difference between the transports.
+
+\paragraph{Experiments.}
+The first experiment, the \emph{mini-sweep}, is 180 runs that target H1--H3 at a fixed 80\,ms RTT. This experiment
+covers the combinations of the three transports, two bitrates (600 and 1200\,kbps), and loss of 0, 2
+and 5\%, all with ten seeds. The second experiment, the \emph{core sweep} (also 180 runs), is the main test of H1
+and H2 and adds an RTT axis, to see where the H1 result holds. It covers three transports at
+600\,kbps with loss of 0, 2, 3.5 and 5\% and RTT of 20, 80 and 160\,ms, with
+five seeds. Each run lasts for 120\,s. For H4, punching was measured separately in 20 attempts
+per NAT pair and transport, each from a fresh port. I would have liked to have more test data
+with more independent variables tested, but due to the nature of these runs and the time required
+for them, I was unable to do so. There can potentially be future work of this nature.
+
+%---------------------------------------------------------------------------
+\section{Evaluation}
+\label{sec:eval}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figs/4_ablation_by_bitrate.png}
+  \caption{On-time ratio versus random loss at 80\,ms RTT, ten
+  seeds per point. Bands are 95\% CIs.}
+  \label{fig:loss}
+\end{figure}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.7\textwidth]{figs/1_ontime_vs_loss_by_rtt.png}
+  \caption{Core sweep: on-time ratio versus loss at three RTTs, 600\,kbps, five
+  seeds per point (180 runs, all valid).}
+  \label{fig:rtt}
+\end{figure*}
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Summary of the hypotheses and how each fared.}
+  \label{tab:verdicts}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    & Prediction & Outcome \\
+    \midrule
+    H1 & QUIC beats TCP under loss   & Partly: only in a band \\
+    H2 & No difference without loss  & Supported \\
+    H3 & QUIC-single $\leq$ TCP      & Rejected \\
+    H4 & NAT type decides; TCP worse & Partly: TCP not worse \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+This section of the report will go through the hypotheses in order
+with respect to the experimental results.
+
+\subsection{H1: QUIC versus TCP under loss}
+\label{sec:h1}
+
+Figure~\ref{fig:loss} (left) shows the 600kbps stream at a RTT of 80ms. At 2\% packet
+loss and below, every transport still succeeds in playing 100\% of chunks on time. At
+5\% packet loss, both version of the QUIC transport stil succeed in delivery on time.
+However, TCP struggles, dropping to only 23.1\%. Practically, this would mean that
+under 5\% packet loss the live stream quality would be incredibly choppy and delayed.
+
+Figure~\ref{fig:rtt} adds the RTT dimension. At 20\,ms, every transport plays
+every chunk on time regardless of packet loss percentage (up to 5\%). At 80\,ms, all transports keep up
+through 3.5\% loss, but at 5\% TCP falls to 21.0\% while QUIC-multi stays at 100\%,
+a paired gap of +79.0 points [70.4, 87.7]. At 160ms, all three
+transports start to suffer. At 2\% packet loss, QUIC-multi plays 45.1\% on time, while TCP
+plays 32.3\% (a gap of +12.8 [1.6, 28.1]). All of this tells me that H1 holds only in part: QUIC-multi performs as well
+as or better than TCP in every configuration, but is strictly better in only a few.
+
+Therefore, loss alone is not the deciding factor for QUIC winning, as RTT seems
+to matter too. As network conditions worsen, the gap between QUIC and TCP rises,
+until it peaks and disappears. Under ideal network conditions, both transports can keep
+up with the upload, and therefore they are equal. Under very poor network conditions,
+neither version of QUIC or TCP can keep up with the stream's upload rate. However,
+QUIC wins in the window in between: here, QUIC can keep up with the stream's bitrate
+but TCP cannot. I believe that this is the real significant benefit of this system
+utilizing QUIC; a larger window of network conditions with a high on-time ratio means
+that there are many more opportunities for this system to be practical.
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Median / p95 chunk arrival delay (s) at 2\% loss in the core sweep,
+  where on-time ratios at 20 and 80\,ms are tied at 100\%.}
+  \label{tab:latency}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    RTT & QUIC-multi & QUIC-single & TCP \\
+    \midrule
+    20\,ms  & 0.41 / 0.83 & 0.41 / 0.83 & 0.45 / 0.88 \\
+    80\,ms  & 0.72 / 1.31 & 0.73 / 1.29 & 1.11 / 2.18 \\
+    160\,ms & 3.19 / 28.0 & 3.03 / 19.2 & 5.90 / 35.4 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Latency.}
+As a side note on latency, QUIC also delivers sooner where on-time ratios are tied
+(Table~\ref{tab:latency}): at 80\,ms and 2\% loss the median chunk arrives in
+0.72\,s against TCP's 1.11\,s, and the p95 drops from 2.18 to 1.31\,s.
+
+\subsection{H2: no loss, no difference}
+\label{sec:h2}
+
+As discussed earlier, at 0\% loss, every transport played 100\% of chunks
+on time. This is moreso just a validation of the testbed over anything,
+as neither transport seems to benefit from it under this scenario.
+Every paired difference is exactly zero, so H2 holds.
+
+\subsection{H3: the single-stream control}
+\label{sec:h3}
+
+H3 seems to be rejected. QUIC-single, the transport version that carries every chunk
+on one single QUIC stream, should suffer
+from the aforementioned HoL blocking issue. Despite this, it seems that wherever
+QUIC wins, QUIC-single outperforms TCP and does at least as well as multi-stream QUIC.
+At 80\,ms and 5\% packet loss it matches QUIC-multi. At 160\,ms and 2\% loss, QUIC-single
+plays 72.6\% of chunks on time, a gap over TCP of +40.4 [14.9, 65.8] against
+QUIC-multi's +12.8.
+
+Doubling the bitrate to 1200kbps, which gets much closer to network capacity,
+the transports separate further in performance. At 2\% loss QUIC-single plays 61.8\% of
+chunks on time, against 27.4\% for QUIC-multi and 17.6\% for TCP. Under load, it seems clear that the
+per-chunk streams are harmful. My current explanation for this is that the concurrent
+streams seem to divide the connection's bandwidth over several chunks, so a significant
+portion of them end up completing late rather than a singular one completing early.
+
+\subsection{H4: connection setup and NAT traversal}
+\label{sec:h4}
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Median time to an encrypted connection after a coordinated punch,
+  in ms (RTTs), at 80\,ms RTT and 0\% loss.}
+  \label{tab:punch}
+  \begin{tabular}{@{}lcc@{}}
+    \toprule
+    NAT pair & QUIC & TCP + TLS \\
+    \midrule
+    Cone -- cone        & 82 (1.0) & 202 (2.5) \\
+    Symmetric -- EIF/ADF cone & 122 (1.5) & 261 (3.3) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The first half of H4 holds; whether a direct connection forms depends on the
+type of NAT. Pairs of symmetric NATs failed and fell back to the relay regardless
+of transport. The second half does not hold up. TCP simultaneous open and UDP
+hole punching succeeded and failed the exact same way.
+
+%---------------------------------------------------------------------------
+\section{Discussion}
+\label{sec:lessons}
+
+\paragraph{Where does QUIC's advantage come from?}
+
+With H3 rejected, it seems clear that QUIC's advantage over TCP does not come from 
+utilizing multiple streams. Rather, it must come from somewhere else in the stack.
+I believe that a likely candidate is loss recovery. QUIC's acknowledgements are not ambiguous
+as TCP's can be, its ACK frames describe more ranges than SACK, and on a timeout, it probes
+rather than collapsing the window as TCP's RTO does. Implementation quality could be another
+potential candidate. In some earlier calibration trials, quinn (the chosen QUIC implementation)
+got roughly 10\% more goodput than TCP, sitting just above the streamed bitrate while TCP
+sits just below. It's possible that small differences like this result from small optimization
+in the stack implementations, meaning this could be a statement moreso about the implementations
+over the protocols themselves.
+
+\paragraph{Why does multiplexing not help?}
+One possible explanation is that splitting bandwidth over multiple chunks
+simultaneously causes them all to be delayed; there may be some optimal configuration here,
+though it would be hard to arrive at with varied network conditions.
+
+\paragraph{Lessons from building the testbed.}
+A significant challenge in this work was ensuring fairness between TCP and QUIC.
+Several bugs in my testbed could have quietly favored one transport over another.
+One bug gave TCP early warning of the simulated packet drop that QUIC didn't get. Another
+bug forced bursty loss for QUIC while TCP was randomized. It took a long time to ensure
+fairness here, which I didn't expect.
+
+\paragraph{Limitations.}
+The testbed is fairly limited. It is run on a single host, with a constant
+number of peers and uniform random packet loss, no bulky loss. Moreover, only one
+form of multi-streaming was test, i.e one chunk per stream. It is possible that more
+granular forms of mult-streaming may still provide some benefit, and P2P live streaming
+is still a system that can be optimized further with further experimentation. Finally,
+the hole punching was just tested on emulated NATs. Testing real world is a natural future
+step.
+
+%---------------------------------------------------------------------------
+\section{Conclusion}
+
+Not all of my hypotheses seemed to survive expectation. Although QUIC does seem
+to bring P2P live streaming systems closer to practicality, it seems that the benefit
+is not directly coming from multiple streams. To answer the research question
+directly: per-chunk QUIC multiplexing does not improve playback continuity or latency
+over a single QUIC stream, and near capacity it makes continuity worse (27.4\% of
+chunks on time against 61.8\% at 1200\,kbps and 2\% loss). Regardless, I believe that innovations in networks
+have made it possible for a real, practical P2P live streaming system being
+built in the future.
+
+%---------------------------------------------------------------------------
+\begin{acks}
+\textbf{Disclosure of generative AI use.}
+This project used Anthropic's Claude Code (Claude Opus models) as a coding and
+writing assistant. Although the design and ideas were largely my own, I utilized
+claude for code implementation and review, especially when it came to to critical
+pieces of software for correctness. I used claude to generate certain figures in the report.
+I also used claude generally to ensure correctness, such as for unit testing and for research,
+to make sure that I am going off of and producing correct information. I reviewed all critical
+code and data to ensure accuracy myself. Finally, I also had claude monitor overnight runs as a
+backup tool in case anything breaks; this was a really, really useful tool to gather data.
+\end{acks}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\end{document}
